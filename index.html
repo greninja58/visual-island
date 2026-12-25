@@ -66,8 +66,17 @@
         <button data-animal="PondDuck2" class="chip">Duck 2</button>
         <button data-animal="PondDuck3" class="chip">Duck 3</button>
       </div>
-      <div style="margin-top:6px;">
-        <button id="btn-follow-exit" class="chip" style="width:100%;">Exit Animal POV (Esc)</button>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:6px;">
+        <button id="btn-follow-control" class="chip" disabled>Control (Enter)</button>
+        <button id="btn-follow-exit" class="chip">Exit POV (Esc)</button>
+      </div>
+      <div id="animal-action-bar" class="chip-grid" style="display:none; margin-top:6px;">
+        <button data-aact="dig" class="chip" title="Dig / Paw (E)">Dig (E)</button>
+        <button data-aact="sit" class="chip" title="Sit / Rest (Q)">Sit (Q)</button>
+        <button data-aact="sleep" class="chip" title="Sleep (Z)">Sleep (Z)</button>
+        <button data-aact="sniff" class="chip" title="Sniff / Foraging (X)">Sniff (X)</button>
+        <button data-aact="jump" class="chip" title="Hop / Dabble (Space)">Jump</button>
+        <button data-aact="call" class="chip" title="Vocal Call (R)">Call (R)</button>
       </div>
     </div>
 

@@ -26,7 +26,7 @@ const renderer = new THREE.WebGLRenderer({
   powerPreference: 'high-performance',
   preserveDrawingBuffer: true,
 });
-const maxNativeDPR = Math.min(window.devicePixelRatio || 1, 1.75);
+const maxNativeDPR = Math.min(window.devicePixelRatio || 1, 1.5);
 let currentDPR = Math.min(maxNativeDPR, 1.5);
 renderer.setPixelRatio(currentDPR);
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -199,9 +199,11 @@ const wildlife = createAnimalSystem({
 // Third-Person Animal Follow Camera State
 const ANIMAL_ORDER = ['RedFoxEast', 'RedFoxWest', 'Kitsune', 'SilverFox', 'ChestnutHorse', 'PalominoHorse', 'PondDuck1', 'PondDuck2', 'PondDuck3'];
 let followAnimalName = null;
+let controlAnimalMode = false;
 let followSnapPending = false;
-let followYawOffset = 0.25;
-let followPitchOffset = 0.26;
+let followCamYaw = 0;
+let followYawOffset = 0.0;
+let followPitchOffset = 0.24;
 let followDist = 4.2;
 let followDragging = false;
 let followLastX = 0, followLastY = 0;
@@ -211,7 +213,39 @@ const _followLookL = new THREE.Vector3();
 const _followCamL = new THREE.Vector3();
 const _followWorldPos = new THREE.Vector3();
 const _followWorldLook = new THREE.Vector3();
+const _ctrlFwd = new THREE.Vector3();
+const _ctrlRight = new THREE.Vector3();
+const _ctrlMove = new THREE.Vector3();
 const followReadout = document.querySelector('#follow-readout');
+const btnFollowControl = document.querySelector('#btn-follow-control');
+const animalActionBar = document.querySelector('#animal-action-bar');
+
+function setControlAnimalMode(on, silent = false) {
+  if (on && !followAnimalName) return;
+  controlAnimalMode = Boolean(on);
+  if (controlAnimalMode && followAnimalName) {
+    const a = wildlife.getAnimalByName(followAnimalName);
+    if (a) {
+      // Lock camera dead-center behind the animal's head looking forward — ZERO spin loop during WASD!
+      followCamYaw = a.heading + Math.PI;
+      followYawOffset = 0.0;
+    }
+  }
+  if (btnFollowControl) {
+    btnFollowControl.classList.toggle('active', controlAnimalMode);
+    btnFollowControl.textContent = controlAnimalMode ? 'Release (Enter)' : 'Control (Enter)';
+    btnFollowControl.disabled = !followAnimalName;
+  }
+  if (animalActionBar) {
+    animalActionBar.style.display = controlAnimalMode ? 'grid' : 'none';
+  }
+  if (!silent && followAnimalName) {
+    const a = wildlife.getAnimalByName(followAnimalName);
+    showToast(controlAnimalMode
+      ? `Controlling ${a?.label || 'Animal'}: WASD move · Shift sprint · Space jump · E dig · Q sit · Z sleep · X sniff`
+      : `Released ${a?.label || 'Animal'} back to AI`);
+  }
+}
 
 function defaultFollowDistFor(species) {
   return species === 'horse' ? 6.2 : species === 'duck' ? 2.8 : 4.2;
@@ -220,7 +254,9 @@ function defaultFollowDistFor(species) {
 function setFollowAnimal(name, silent = false) {
   if (!name) {
     if (!followAnimalName) return;
+    setControlAnimalMode(false, true);
     followAnimalName = null;
+    if (btnFollowControl) btnFollowControl.disabled = true;
     if (followReadout) followReadout.textContent = 'Free Cam';
     lastFollowHudText = 'Free Cam';
     document.querySelectorAll('#animal-follow-buttons .chip').forEach((el) => el.classList.remove('active'));
@@ -244,14 +280,16 @@ function setFollowAnimal(name, silent = false) {
   controls.enabled = false;
   followAnimalName = name;
   followSnapPending = true;
-  followYawOffset = 0.3;
+  followYawOffset = 0.0;
+  followCamYaw = targetAnimal.heading + Math.PI;
   followPitchOffset = targetAnimal.species === 'duck' ? 0.46 : 0.24;
   followDist = defaultFollowDistFor(targetAnimal.species);
+  if (btnFollowControl) btnFollowControl.disabled = false;
   document.querySelectorAll('#animal-follow-buttons .chip').forEach((el) => {
     el.classList.toggle('active', el.dataset.animal === name);
   });
   document.querySelectorAll('#shot-buttons .chip').forEach((el) => el.classList.remove('active'));
-  if (!silent) showToast(`Following ${targetAnimal.label} (3P POV) · Drag orbit · Scroll zoom · Esc exit`);
+  if (!silent) showToast(`Following ${targetAnimal.label} (3P POV) · Enter to control · Drag orbit · Esc exit`);
 }
 
 // =========================================================
@@ -493,7 +531,7 @@ function applyTimeOfDay(t) {
     scene.fog.color.lerp(cFlashFog, lightningFlash * 0.32);
     sharedUniforms.uHorizonColor.value.lerp(cFlashHorizon, lightningFlash * 0.25);
   }
-  renderer.shadowMap.needsUpdate = true;
+  // Shadow map refreshed at 10 Hz via shadowTimer in render loop (stops 60 Hz shadow stalls!)
 }
 
 applyTimeOfDay(timeOfDay);
@@ -577,6 +615,14 @@ document.querySelectorAll('#animal-follow-buttons .chip').forEach((btn) => {
   btn.addEventListener('click', () => setFollowAnimal(btn.dataset.animal));
 });
 document.querySelector('#btn-follow-exit')?.addEventListener('click', () => setFollowAnimal(null));
+btnFollowControl?.addEventListener('click', () => setControlAnimalMode(!controlAnimalMode));
+document.querySelectorAll('#animal-action-bar .chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    if (!followAnimalName) return;
+    const res = wildlife.triggerAction(followAnimalName, btn.dataset.aact, weatherState);
+    if (res?.msg) showToast(res.msg);
+  });
+});
 
 timeSlider.addEventListener('input', (e) => {
   timeOfDay = parseFloat(e.target.value);
@@ -764,7 +810,9 @@ window.addEventListener('pointermove', (e) => {
     walkLastX = e.clientX;
     walkLastY = e.clientY;
   } else if (followAnimalName && followDragging) {
-    followYawOffset -= (e.clientX - followLastX) * 0.006;
+    const dyaw = (e.clientX - followLastX) * 0.006;
+    if (controlAnimalMode) followCamYaw -= dyaw;
+    else followYawOffset -= dyaw;
     followPitchOffset = THREE.MathUtils.clamp(followPitchOffset + (e.clientY - followLastY) * 0.0045, 0.06, 1.15);
     followLastX = e.clientX;
     followLastY = e.clientY;
@@ -848,6 +896,20 @@ window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
   const k = e.key.toLowerCase();
   keysPressed.add(k);
+  if (k === 'enter' && followAnimalName) {
+    e.preventDefault();
+    setControlAnimalMode(!controlAnimalMode);
+    return;
+  }
+  if (controlAnimalMode && followAnimalName) {
+    if (k === 'escape') { setFollowAnimal(null); return; }
+    if (k === 'e') { const res = wildlife.triggerAction(followAnimalName, 'dig', weatherState); if (res?.msg) showToast(res.msg); return; }
+    if (k === 'q') { const res = wildlife.triggerAction(followAnimalName, 'sit', weatherState); if (res?.msg) showToast(res.msg); return; }
+    if (k === 'z') { const res = wildlife.triggerAction(followAnimalName, 'sleep', weatherState); if (res?.msg) showToast(res.msg); return; }
+    if (k === 'x') { const res = wildlife.triggerAction(followAnimalName, 'sniff', weatherState); if (res?.msg) showToast(res.msg); return; }
+    if (k === 'r') { const res = wildlife.triggerAction(followAnimalName, 'call', weatherState); if (res?.msg) showToast(res.msg); return; }
+    if (k === ' ') { e.preventDefault(); const res = wildlife.triggerAction(followAnimalName, 'jump', weatherState); if (res?.msg) showToast(res.msg); return; }
+  }
   if (k === ' ') {
     if (!walkMode) {
       e.preventDefault();
@@ -1066,6 +1128,12 @@ window.__ISLAND_DEBUG__ = {
   getDugHoles() {
     return wildlife.getDugHoles();
   },
+  setControlAnimal(on) {
+    setControlAnimalMode(on, true);
+  },
+  triggerAnimalAction(actionName) {
+    return followAnimalName ? wildlife.triggerAction(followAnimalName, actionName, weatherState) : null;
+  },
 };
 
 function onResize() {
@@ -1129,37 +1197,38 @@ renderer.setAnimationLoop((now) => {
     }
   }
   lightningFlash = Math.max(0, lightningFlash - rawDt * 3.4);
-  // Dirty-checked atmosphere update (zero wasted recompute or DOM writes!)
-  const atmoSig = `${activeSeason}|${Math.round(timeOfDay * 500)}|${Math.round(weatherState.rain * 100)}|${Math.round(weatherState.snow * 100)}|${Math.round(weatherState.storm * 100)}|${Math.round(weatherState.dryness * 100)}|${Math.round(lightningFlash * 50)}`;
+  // Dirty-checked atmosphere update (quantized to avoid 60 Hz sky/fog thrashing during smooth transitions!)
+  const atmoSig = `${activeSeason}|${Math.round(timeOfDay * 200)}|${Math.round(weatherState.rain * 20)}|${Math.round(weatherState.snow * 20)}|${Math.round(weatherState.storm * 20)}|${Math.round(weatherState.dryness * 20)}|${Math.round(lightningFlash * 16)}`;
   if (atmoSig !== lastAtmoSig) {
     lastAtmoSig = atmoSig;
     applyTimeOfDay(timeOfDay);
   }
 
-  // Refresh shadow map at ~20 Hz instead of every frame (huge GPU scaling win!)
+  // Refresh shadow map at ~10 Hz instead of every frame (cuts shadow GPU time in half!)
   shadowTimer += rawDt;
-  if (shadowTimer >= 0.05) {
+  if (shadowTimer >= 0.10) {
     shadowTimer = 0;
     renderer.shadowMap.needsUpdate = true;
   }
 
-  // Lightweight rolling auto-DPR governor keeps camera motion buttery smooth as the scene grows
+  // Smooth auto-DPR governor with wide hysteresis & 4s cooldown (eliminates periodic resize stutter!)
   perfAccum += rawDt;
   perfFrames++;
-  if (perfAccum >= 0.65) {
+  if (perfAccum >= 1.1) {
     const fps = perfFrames / perfAccum;
     const avgMs = (perfAccum / perfFrames) * 1000;
     perfCooldown -= perfAccum;
     if (perfCooldown <= 0) {
       let nextDPR = currentDPR;
-      if (avgMs > 23.0 && currentDPR > 0.78) nextDPR = Math.max(0.75, currentDPR - 0.15);
-      else if (avgMs < 13.5 && currentDPR < maxNativeDPR) nextDPR = Math.min(maxNativeDPR, currentDPR + 0.1);
+      if (avgMs > 30.0 && currentDPR > 0.78) nextDPR = Math.max(0.75, currentDPR - 0.15);
+      else if (avgMs < 11.0 && currentDPR < maxNativeDPR) nextDPR = Math.min(maxNativeDPR, currentDPR + 0.1);
       if (Math.abs(nextDPR - currentDPR) >= 0.05) {
         currentDPR = nextDPR;
         renderer.setPixelRatio(currentDPR);
         renderer.setSize(window.innerWidth, window.innerHeight);
         composer.setSize(window.innerWidth, window.innerHeight);
-        perfCooldown = 1.5;
+        bloomPass.setSize(Math.max(2, Math.floor(window.innerWidth * 0.5)), Math.max(2, Math.floor(window.innerHeight * 0.5)));
+        perfCooldown = 4.0;
       }
     }
     if (perfReadoutEl) perfReadoutEl.textContent = `${Math.round(fps)} fps · DPR ${currentDPR.toFixed(2)}`;
@@ -1232,8 +1301,26 @@ renderer.setAnimationLoop((now) => {
   // Elemental Physics & Chemistry simulation (Fire · Water · Air · Stone · Flora at 12 Hz)
   elements.update(dt, elapsed, windStrength, weatherState);
 
-  // Autonomous Textured Rigged Wildlife (Foxes, Kitsune, Highland Horses, Tarn Ducks)
-  wildlife.update(dt, elapsed, windStrength, weatherState);
+  // Autonomous Textured Rigged Wildlife (with optional decoupled camera-relative player control!)
+  let animalCtrl = null;
+  if (controlAnimalMode && followAnimalName) {
+    // Strictly decoupled from animal.heading -> ZERO dizzying camera spin when pressing A/S/D!
+    _ctrlFwd.set(-Math.sin(followCamYaw), 0, -Math.cos(followCamYaw));
+    _ctrlRight.set(Math.cos(followCamYaw), 0, -Math.sin(followCamYaw));
+    _ctrlMove.set(0, 0, 0);
+    if (keysPressed.has('w') || keysPressed.has('arrowup'))    _ctrlMove.add(_ctrlFwd);
+    if (keysPressed.has('s') || keysPressed.has('arrowdown'))  _ctrlMove.sub(_ctrlFwd);
+    if (keysPressed.has('d') || keysPressed.has('arrowright')) _ctrlMove.add(_ctrlRight);
+    if (keysPressed.has('a') || keysPressed.has('arrowleft'))  _ctrlMove.sub(_ctrlRight);
+    if (_ctrlMove.lengthSq() > 1e-4) _ctrlMove.normalize();
+    animalCtrl = {
+      name: followAnimalName,
+      moveX: _ctrlMove.x,
+      moveZ: _ctrlMove.z,
+      sprint: keysPressed.has('shift'),
+    };
+  }
+  wildlife.update(dt, elapsed, windStrength, weatherState, animalCtrl);
 
   // Update world matrix of hover-drifting islandRoot before all physics/camera transforms
   islandRoot.updateMatrixWorld();
@@ -1284,7 +1371,16 @@ renderer.setAnimationLoop((now) => {
       const lookH = fa.species === 'horse' ? 0.92 : fa.species === 'duck' ? 0.16 : 0.42;
       const sinkAdj = fa.state === 'sleep' ? (fa.species === 'horse' ? -0.35 : -0.18) : fa.state === 'sit' ? -0.08 : 0.0;
       _followLookL.set(fa.pos.x, fa.pos.y + Math.max(0.14, lookH + sinkAdj), fa.pos.z);
-      const camYaw = fa.heading + Math.PI + followYawOffset;
+      // In Control Mode, followCamYaw stays locked to YOUR chosen aim angle (never spins with animal turns!)
+      // In AI Watch Mode, gently glides behind the animal's heading + optional drag offset.
+      if (!controlAnimalMode) {
+        const wantCamYaw = fa.heading + Math.PI + followYawOffset;
+        let yDiff = wantCamYaw - followCamYaw;
+        while (yDiff > Math.PI) yDiff -= Math.PI * 2;
+        while (yDiff < -Math.PI) yDiff += Math.PI * 2;
+        followCamYaw += yDiff * (followSnapPending ? 1 : Math.min(1, rawDt * 4.0));
+      }
+      const camYaw = followCamYaw;
       const hDist = Math.cos(followPitchOffset) * followDist;
       const vDist = Math.sin(followPitchOffset) * followDist;
       _followPosL.set(
@@ -1311,7 +1407,7 @@ renderer.setAnimationLoop((now) => {
       camera.lookAt(controls.target);
       orbitDesiredPos.copy(camera.position);
       const stLabel = ANIMAL_STATE_LABELS[fa.state] || fa.state;
-      const nextText = `${fa.label} · ${stLabel}`;
+      const nextText = `${fa.label} · ${controlAnimalMode ? 'YOU · ' : ''}${stLabel}`;
       if (followReadout && nextText !== lastFollowHudText) {
         followReadout.textContent = nextText;
         lastFollowHudText = nextText;

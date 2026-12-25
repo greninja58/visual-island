@@ -16,7 +16,7 @@ Run locally or deploy straight to **Vercel**, **Netlify**, or **Render** as a st
   - **12 Rigged Flying Birds** (`stork.glb`, `parrot.glb`, `flamingo.glb`) + **6 plump PBR Fish** (`fish.glb`) gliding on centripetal Catmull-Rom loops + **12 alpha-cutout butterflies**.
   - **Skeletal Wildlife Behaviors & Persistent Dug Holes**: additive bone articulation on `fox.glb` powers alternating front-leg digging strokes (carving persistent, seasonally tinted 3D overturned-soil holes that wash smooth in rain), folded rear haunches when sitting, curled donut sleeping poses, and sweeping sniffing heads. Horses ease into a calm resting pose when sleeping; all land animals enforce static obstacle collision sensors, animal-to-animal separation, hard dry-land shoreline barriers, and gentle mass-scaled prop nudges.
   - **Distinct 5-Season Weather AI**: **Summer** drives animals toward cool tree shade & faster thirst; **Monsoon** wakes open sleepers to shelter under the Tea Gazebo, Windmill eave, or healthy leafy canopies (with 70% drier coats); **Winter** lets foxes play & dig in snow with frosty breath wisps while sleeping near the campfire or under cover; **Typhoon** blocks sleep entirely, prefers solid roofed sheds over swaying trees, and crouches bracing the wind (`Bracing Storm`).
-  - **Third-Person Animal Follow POV**: dedicated **Wildlife 3P POV** selector (`0` cycles all 9 animals, `Esc` exits) with instant camera snap, live behavior status readout, drag-to-orbit, scroll/pinch zoom, and eye-bubble anti-clipping.
+  - **Third-Person Animal Follow & Playable Control**: dedicated **Wildlife 3P POV** selector (`0` cycles all 9 animals, `Esc` exits) with instant camera snap, live behavior status readout, drag-to-orbit, scroll/pinch zoom, eye-bubble anti-clipping, and optional **Control (`Enter`)** mode to steer any fox, horse, or duck directly (`WASD` move, `Shift` sprint/gallop/fast swim, `Space` hop/dabble, `E` dig, `Q` sit, `Z` sleep with weather rules, `X` sniff, `R` call).
 - **Linear HDR Visual & Shader Pipeline (`js/shaders.js`)**
   - **HalfFloat HDR `EffectComposer`** → half-resolution `UnrealBloomPass` → ACES Filmic `OutputPass`.
   - **Triplanar karst terrain shader** with limestone strata bands, `F2 - F1` rock fracture cracks, height-blended meadow/cobble/cliff/wet-bed splatting, hanging moss, rain-splattered flat puddles (matte rain-dampened turf, zero glass glare), animated Voronoi riverbed caustics, localized ground scorch zones, Summer drought patches, Typhoon dust, and accumulating Winter snow.
@@ -114,7 +114,8 @@ visual-island/
 | **Click crate / barrel / relic / boulder** | Toss physically with impulse |
 | **`B` / `O` / `G` / `P`** | Drop crate / recall elemental relic / wind gust / reset props |
 | **`F` / `U`** | Ignite dry wood or tree / rain splash (douse & regrow stumps) |
-| **`0` / `Esc`** | Cycle third-person Animal Follow POV / exit to Free Orbit |
+| **`0` / `Enter` / `Esc`** | Cycle third-person Animal Follow POV / take or release direct control / exit to Free Orbit |
+| **`E` / `Q` / `Z` / `X` / `R`** | *(While controlling an animal)* Dig / Sit / Sleep / Sniff / Call (`Space` hop or dabble) |
 | **`1–9`** | Camera presets (`Hero`, `Waterfall`, `Windmill`, `Bridge`, `Orchard`, `Outpost`, `Skiff`, `Underside`, `Canopy`) |
 | **`C` / `Space` / `M` / `H`** | Cinema Tour / Pause / Audio On-Off / Hide HUD |
 
@@ -140,7 +141,7 @@ visual-island/
 ## Performance & Optimization Highlights
 
 - **Single-draw-call instancing** for grass tufts, wildflowers, stems, reeds, and pooled particle layers.
-- **Half-resolution `UnrealBloomPass`**, ~**20 Hz shadow map refresh**, and a **rolling auto-DPR governor** (`0.75–1.75`) keeping navigation smooth across devices.
+- **Half-resolution `UnrealBloomPass`**, ~**10 Hz shadow map refresh** (no 60 Hz shadow stalls during season blends), staggered **3 Hz shelter queries**, non-shadow-casting low soil rims, and a wide-hysteresis **rolling auto-DPR governor** (`0.75–1.5`, `4 s` cooldown) keeping navigation smooth without resize stutters.
 - **Zero-allocation render loops** (hoisted scratch vectors, matrices, colors, and quaternions) and dirty-checked atmosphere/DOM updates.
 - **Fixed-timestep physics** (`60 Hz` accumulator) and **12 Hz elemental chemistry simulation**.
 

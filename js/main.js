@@ -435,7 +435,8 @@ const SEASONS = {
   typhoon: { label: 'Typhoon', rain: 0.65, snow: 0.0,  storm: 1.0,  dryness: 0.0,  windBoost: 2.2, fogTint: 0x4b463d, fogMul: 2.15, sunMul: 0.34, skyDesat: 0.68 },
 };
 let activeSeason = 'spring';
-let autoCycleSeasons = false;
+let autoCycleSeasons = true;
+let autoCycleTime = true;
 let seasonCycleTimer = 0;
 let lightningFlash = 0;
 let lightningCooldown = 3.8;
@@ -682,6 +683,10 @@ document.querySelector('#season-auto')?.addEventListener('change', (e) => {
   autoCycleSeasons = e.target.checked;
   seasonCycleTimer = 0;
   showToast(autoCycleSeasons ? 'Auto season cycle enabled' : 'Auto season cycle paused');
+});
+document.querySelector('#time-auto')?.addEventListener('change', (e) => {
+  autoCycleTime = e.target.checked;
+  showToast(autoCycleTime ? 'Auto time-of-day cycle enabled' : 'Time of day paused');
 });
 
 driftToggle.addEventListener('change', (e) => {
@@ -1079,6 +1084,14 @@ window.__ISLAND_DEBUG__ = {
   setSeason(name, instantSnow = true) {
     setSeason(name, instantSnow);
   },
+  setAutoCycles(seasonOn, timeOn) {
+    autoCycleSeasons = Boolean(seasonOn);
+    autoCycleTime = Boolean(timeOn);
+    const sEl = document.querySelector('#season-auto');
+    const tEl = document.querySelector('#time-auto');
+    if (sEl) sEl.checked = autoCycleSeasons;
+    if (tEl) tEl.checked = autoCycleTime;
+  },
   getState() {
     return { activeSeason, ...weatherState, bodies: physicsWorld?.bodies?.length ?? 0 };
   },
@@ -1160,6 +1173,10 @@ renderer.setAnimationLoop((now) => {
   sharedUniforms.uTime.value = elapsed;
 
   // Smoothly blend active season weather + gradual snow buildup/melt + typhoon lightning
+  if (autoCycleTime && isPlaying) {
+    timeOfDay = (timeOfDay + dt * 0.0085) % 1.0; // full Dawn->Golden->Dusk->Night->Dawn loop in ~118s!
+    timeSlider.value = String(timeOfDay);
+  }
   if (autoCycleSeasons && isPlaying) {
     seasonCycleTimer += dt;
     if (seasonCycleTimer > 22.0) {

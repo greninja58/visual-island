@@ -6,9 +6,11 @@ import {
   getMainIslandRadiusAt,
   eastRadiusAt,
   westRadiusAt,
+  northRadiusAt,
   sampleMainTopHeight,
   sampleEastTopHeight,
   sampleWestTopHeight,
+  sampleNorthTopHeight,
   streamCenterX,
   streamHalfWidth,
   STREAM_START_Z,
@@ -139,6 +141,7 @@ function makeSpiritHaloMesh() {
 }
 
 export const ANIMAL_STATE_LABELS = {
+  cross_bridge: 'Crossing Bridge',
   wander: 'Wandering',
   sprint: 'Sprinting',
   sniff: 'Sniffing',
@@ -171,6 +174,7 @@ export function createAnimalSystem({
   getActiveFires,
   solidObstacles = [],
   trees = [],
+  bridges = [],
   campfirePos = null,
   audio,
 }) {
@@ -392,26 +396,69 @@ export function createAnimalSystem({
 
   function islandSampler(islandName) {
     if (islandName === 'east') {
-      return {
-        offset: islandOffsets.east,
-        radiusAt: eastRadiusAt,
-        topH: sampleEastTopHeight,
-        safePad: 2.2,
-      };
+      return { name: 'east', offset: islandOffsets.east, radiusAt: eastRadiusAt, topH: sampleEastTopHeight, safePad: 2.2 };
     }
     if (islandName === 'west') {
-      return {
-        offset: islandOffsets.west,
-        radiusAt: westRadiusAt,
-        topH: sampleWestTopHeight,
-        safePad: 2.6,
-      };
+      return { name: 'west', offset: islandOffsets.west, radiusAt: westRadiusAt, topH: sampleWestTopHeight, safePad: 2.6 };
     }
+    if (islandName === 'north') {
+      return { name: 'north', offset: islandOffsets.north, radiusAt: northRadiusAt, topH: sampleNorthTopHeight, safePad: 2.2 };
+    }
+    return { name: 'main', offset: new THREE.Vector3(0, 0, 0), radiusAt: getMainIslandRadiusAt, topH: sampleMainTopHeight, safePad: 3.0 };
+  }
+
+  // Pre-sampled fast bridge lookup tables (zero per-frame heap allocations!)
+  const bridgeTables = bridges.map((b) => {
+    const N = 24;
+    const pts = [], tangs = [], rights = [];
+    for (let i = 0; i <= N; i++) {
+      const t = i / N;
+      const p = b.curve.getPointAt(t);
+      const tg = b.curve.getTangentAt(t).normalize();
+      const rt = new THREE.Vector3(-tg.z, 0, tg.x).normalize();
+      pts.push(p); tangs.push(tg); rights.push(rt);
+    }
+    return { ...b, N, pts, tangs, rights };
+  });
+
+  function queryBridgeAt(x, z, extraMargin = 0.35) {
+    let best = null;
+    let bestDist = Infinity;
+    for (let bi = 0; bi < bridgeTables.length; bi++) {
+      const b = bridgeTables[bi];
+      const maxLat = b.halfWidth + extraMargin;
+      for (let i = 0; i < b.N; i++) {
+        const a = b.pts[i], c = b.pts[i + 1];
+        const abx = c.x - a.x, abz = c.z - a.z;
+        const lenSq = abx * abx + abz * abz;
+        if (lenSq < 1e-6) continue;
+        const s = clamp(((x - a.x) * abx + (z - a.z) * abz) / lenSq, 0, 1);
+        const px = a.x + abx * s, pz = a.z + abz * s;
+        const d = Math.hypot(x - px, z - pz);
+        if (d <= maxLat && d < bestDist) {
+          bestDist = d;
+          const t = (i + s) / b.N;
+          const py = a.y + (c.y - a.y) * s;
+          const tg = b.tangs[i], rt = b.rights[i];
+          const lat = (x - px) * rt.x + (z - pz) * rt.z;
+          best = { bridge: b, t, px, py, pz, tg, rt, lat, dist: d };
+        }
+      }
+    }
+    return best;
+  }
+
+  function pickBridgeCrossingFor(a) {
+    const curIsland = a.info.name || 'main';
+    const cands = bridgeTables.filter((b) => b.fromIsland === curIsland || b.toIsland === curIsland);
+    if (!cands.length) return null;
+    const b = cands[Math.floor(rng() * cands.length)];
+    const goForward = b.fromIsland === curIsland && (b.toIsland !== curIsland || a.pos.x < b.pts[Math.floor(b.N * 0.5)].x);
     return {
-      offset: new THREE.Vector3(0, 0, 0),
-      radiusAt: getMainIslandRadiusAt,
-      topH: sampleMainTopHeight,
-      safePad: 3.0,
+      bridge: b,
+      goal: goForward
+        ? { x: b.pts[b.N].x + b.tangs[b.N].x * 1.4, z: b.pts[b.N].z + b.tangs[b.N].z * 1.4 }
+        : { x: b.pts[0].x - b.tangs[0].x * 1.4, z: b.pts[0].z - b.tangs[0].z * 1.4 },
     };
   }
 
@@ -1166,15 +1213,18 @@ export function createAnimalSystem({
           // Cancel resting/digging poses smoothly when moving
           a.state = playerControl.sprint ? 'sprint' : 'wander';
           a.stateTimer = 2.0;
-          // Clamp strictly inside safe island rim
-          const relX = a.pos.x - a.info.offset.x;
-          const relZ = a.pos.z - a.info.offset.z;
-          const rad = Math.hypot(relX, relZ);
-          const maxR = a.info.radiusAt(Math.atan2(relZ, relX)) - a.info.safePad;
-          if (rad > maxR) {
-            const sc = maxR / rad;
-            a.pos.x = a.info.offset.x + relX * sc;
-            a.pos.z = a.info.offset.z + relZ * sc;
+          // Allow player to walk straight across any bridge corridor (bypass rim clamp!)
+          const onB = queryBridgeAt(a.pos.x, a.pos.z, 0.55);
+          if (!onB) {
+            const relX = a.pos.x - a.info.offset.x;
+            const relZ = a.pos.z - a.info.offset.z;
+            const rad = Math.hypot(relX, relZ);
+            const maxR = a.info.radiusAt(Math.atan2(relZ, relX)) - a.info.safePad;
+            if (rad > maxR) {
+              const sc = maxR / rad;
+              a.pos.x = a.info.offset.x + relX * sc;
+              a.pos.z = a.info.offset.z + relZ * sc;
+            }
           }
         } else {
           a.speed = THREE.MathUtils.lerp(a.speed, 0, Math.min(1, dt * 9.0));
@@ -1365,6 +1415,17 @@ export function createAnimalSystem({
         } else if (r < 0.72 && prevState !== 'survey_graze') {
           a.state = 'survey_graze';
           a.stateTimer = 3.5 + rng() * 3.5;
+        } else if (bridgeTables.length > 0 && r < 0.86 && prevState !== 'cross_bridge') {
+          const cross = pickBridgeCrossingFor(a);
+          if (cross) {
+            a.state = 'cross_bridge';
+            a.goal = cross.goal;
+            a.stateTimer = 14.0;
+          } else {
+            a.state = 'wander';
+            a.goal = pickLandGoal(a.info, a.side);
+            a.stateTimer = 6.0 + rng() * 6.0;
+          }
         } else {
           a.state = 'wander';
           a.goal = pickLandGoal(a.info, a.side);
@@ -1493,19 +1554,25 @@ export function createAnimalSystem({
         const nx = a.pos.x + Math.sin(a.heading) * a.speed * dt;
         const nz = a.pos.z + Math.cos(a.heading) * a.speed * dt;
 
-        // Clamp strictly inside safe island rim so no animal ever walks off a cliff into sky!
-        const relX = nx - a.info.offset.x;
-        const relZ = nz - a.info.offset.z;
-        const rad = Math.hypot(relX, relZ);
-        const maxR = a.info.radiusAt(Math.atan2(relZ, relX)) - a.info.safePad;
-        if (rad < maxR) {
+        // Allow animals crossing a bridge to pass seamlessly beyond the island rim!
+        const hitBridge = queryBridgeAt(nx, nz, 0.55);
+        if (hitBridge || a.state === 'cross_bridge') {
           a.pos.x = nx;
           a.pos.z = nz;
         } else {
-          const clampScale = maxR / rad;
-          a.pos.x = a.info.offset.x + relX * clampScale;
-          a.pos.z = a.info.offset.z + relZ * clampScale;
-          a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + (a.species === 'horse' ? 0.9 : 0));
+          const relX = nx - a.info.offset.x;
+          const relZ = nz - a.info.offset.z;
+          const rad = Math.hypot(relX, relZ);
+          const maxR = a.info.radiusAt(Math.atan2(relZ, relX)) - a.info.safePad;
+          if (rad < maxR) {
+            a.pos.x = nx;
+            a.pos.z = nz;
+          } else {
+            const clampScale = maxR / rad;
+            a.pos.x = a.info.offset.x + relX * clampScale;
+            a.pos.z = a.info.offset.z + relZ * clampScale;
+            a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + (a.species === 'horse' ? 0.9 : 0));
+          }
         }
 
         // Anti-stuck breakout detector: if trying to move but blocked < 0.35m for 1.4s, pick a fresh wide-open goal!
@@ -1525,37 +1592,39 @@ export function createAnimalSystem({
         a.turnRate = THREE.MathUtils.lerp(a.turnRate ?? 0, 0, Math.min(1, dt * 6));
       }
 
-      // Hard physical push-out guarantees: NEVER clip into boulders/trees/pillars & NEVER walk underwater!
-      pushOutOfObstacles(a.pos, a.colRadius ?? 0.65);
-      if (a.info.offset.lengthSq() < 0.1) {
-        const hitWater = pushOutOfWater(a.pos, a.side || 1);
-        if (hitWater && a.state === 'seek_water') {
-          a.state = 'drink';
-          a.stateTimer = 3.8;
-          a.speed = 0;
-        } else if (hitWater && a.state !== 'drink') {
-          a.side = a.pos.x >= streamCenterX(a.pos.z) ? 1 : -1;
-          a.goal = pickLandGoal(a.info, a.side, true, a.colRadius ?? 0.65);
+      // Bridge-aware clamping, deck elevation & seamless island handoff (works for BOTH AI and WASD control!)
+      const activeBridge = queryBridgeAt(a.pos.x, a.pos.z, 0.45);
+      if (activeBridge) {
+        a.onBridge = activeBridge.bridge.name;
+        const maxLat = Math.max(0.15, activeBridge.bridge.halfWidth - 0.18);
+        if (Math.abs(activeBridge.lat) > maxLat) {
+          const clampedLat = clamp(activeBridge.lat, -maxLat, maxLat);
+          a.pos.x = activeBridge.px + activeBridge.rt.x * clampedLat;
+          a.pos.z = activeBridge.pz + activeBridge.rt.z * clampedLat;
         }
-      }
-      // Keep land animals off the windmill plinth center too
-      if (a.info.offset.lengthSq() < 0.1) {
-        const pdx = a.pos.x - PAVILION_POS.x;
-        const pdz = a.pos.z - PAVILION_POS.z;
-        const pMin = 3.55 + (a.colRadius ?? 0.6);
-        const pdSq = pdx * pdx + pdz * pdz;
-        if (pdSq < pMin * pMin) {
-          const pd = Math.max(0.001, Math.sqrt(pdSq));
-          a.pos.x = PAVILION_POS.x + (pdx / pd) * pMin;
-          a.pos.z = PAVILION_POS.z + (pdz / pd) * pMin;
+        // Smooth handoff between origin and destination islands at bridge endpoints
+        if (activeBridge.t <= 0.06) {
+          a.info = islandSampler(activeBridge.bridge.fromIsland);
+          if (a.info.name === 'main') a.side = a.pos.x >= streamCenterX(a.pos.z) ? 1 : -1;
+        } else if (activeBridge.t >= 0.94) {
+          a.info = islandSampler(activeBridge.bridge.toIsland);
+          if (a.info.name === 'main') a.side = a.pos.x >= streamCenterX(a.pos.z) ? 1 : -1;
         }
-      }
-      } // end if (!isControlled) — apply shared terrain/obstacle safety to controlled animals too!
-
-      if (isControlled) {
+      } else {
+        a.onBridge = null;
         pushOutOfObstacles(a.pos, a.colRadius ?? 0.65);
         if (a.info.offset.lengthSq() < 0.1) {
-          pushOutOfWater(a.pos, a.side || 1);
+          const hitWater = pushOutOfWater(a.pos, a.side || 1);
+          if (!isControlled) {
+            if (hitWater && a.state === 'seek_water') {
+              a.state = 'drink';
+              a.stateTimer = 3.8;
+              a.speed = 0;
+            } else if (hitWater && a.state !== 'drink') {
+              a.side = a.pos.x >= streamCenterX(a.pos.z) ? 1 : -1;
+              a.goal = pickLandGoal(a.info, a.side, true, a.colRadius ?? 0.65);
+            }
+          }
           const pdx = a.pos.x - PAVILION_POS.x;
           const pdz = a.pos.z - PAVILION_POS.z;
           const pMin = 3.55 + (a.colRadius ?? 0.6);
@@ -1567,15 +1636,59 @@ export function createAnimalSystem({
           }
         }
       }
+      } // end if (!isControlled) — apply shared bridge/terrain/obstacle safety to controlled animals too!
 
-      // Smooth terrain grounding, natural slope pitch alignment & expressive behavioral poses!
+      if (isControlled) {
+        const cBridge = queryBridgeAt(a.pos.x, a.pos.z, 0.45);
+        if (cBridge) {
+          a.onBridge = cBridge.bridge.name;
+          const maxLat = Math.max(0.15, cBridge.bridge.halfWidth - 0.18);
+          if (Math.abs(cBridge.lat) > maxLat) {
+            const clampedLat = clamp(cBridge.lat, -maxLat, maxLat);
+            a.pos.x = cBridge.px + cBridge.rt.x * clampedLat;
+            a.pos.z = cBridge.pz + cBridge.rt.z * clampedLat;
+          }
+          if (cBridge.t <= 0.06) {
+            a.info = islandSampler(cBridge.bridge.fromIsland);
+            if (a.info.name === 'main') a.side = a.pos.x >= streamCenterX(a.pos.z) ? 1 : -1;
+          } else if (cBridge.t >= 0.94) {
+            a.info = islandSampler(cBridge.bridge.toIsland);
+            if (a.info.name === 'main') a.side = a.pos.x >= streamCenterX(a.pos.z) ? 1 : -1;
+          }
+        } else {
+          a.onBridge = null;
+          pushOutOfObstacles(a.pos, a.colRadius ?? 0.65);
+          if (a.info.offset.lengthSq() < 0.1) {
+            pushOutOfWater(a.pos, a.side || 1);
+            const pdx = a.pos.x - PAVILION_POS.x;
+            const pdz = a.pos.z - PAVILION_POS.z;
+            const pMin = 3.55 + (a.colRadius ?? 0.6);
+            const pdSq = pdx * pdx + pdz * pdz;
+            if (pdSq < pMin * pMin) {
+              const pd = Math.max(0.001, Math.sqrt(pdSq));
+              a.pos.x = PAVILION_POS.x + (pdx / pd) * pMin;
+              a.pos.z = PAVILION_POS.z + (pdz / pd) * pMin;
+            }
+          }
+        }
+      }
+
+      // Smooth bridge-or-terrain grounding + exact slope pitch alignment!
       const lx = a.pos.x - a.info.offset.x;
       const lz = a.pos.z - a.info.offset.z;
-      const gy = a.info.offset.y + a.info.topH(lx, lz);
       const fwdX = Math.sin(a.heading);
       const fwdZ = Math.cos(a.heading);
-      const gAhead = a.info.offset.y + a.info.topH(lx + fwdX * 0.55, lz + fwdZ * 0.55);
-      const slopePitch = Math.atan2(gy - gAhead, 0.55) * 0.65;
+      const finalBridge = a.onBridge ? queryBridgeAt(a.pos.x, a.pos.z, 0.55) : null;
+      let gy, slopePitch;
+      if (finalBridge) {
+        gy = finalBridge.py + finalBridge.bridge.surfaceOffset;
+        const alignSign = (fwdX * finalBridge.tg.x + fwdZ * finalBridge.tg.z) >= 0 ? -1 : 1;
+        slopePitch = Math.atan2(finalBridge.tg.y, Math.hypot(finalBridge.tg.x, finalBridge.tg.z)) * alignSign * 0.85;
+      } else {
+        gy = a.info.offset.y + a.info.topH(lx, lz);
+        const gAhead = a.info.offset.y + a.info.topH(lx + fwdX * 0.55, lz + fwdZ * 0.55);
+        slopePitch = Math.atan2(gy - gAhead, 0.55) * 0.65;
+      }
 
       // Target body sink, pitch & curl roll per state (foxes sit upright, curl cozy sideways asleep, nose-dip to sniff/dig!)
       let tgtSink = 0, tgtPitch = 0, tgtRoll = 0;

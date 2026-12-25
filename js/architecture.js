@@ -1118,5 +1118,44 @@ export function buildArchitectureSystem(sharedUniforms, shrineOffset, islandOffs
     crystalMat,
     deckBoxes,
     solidCylinders,
+    walkableBridges: [
+      { name: 'eastBridge', curve: eastDeckCurve, fromIsland: 'main', toIsland: 'east', halfWidth: 0.92, surfaceOffset: 0.17 },
+      {
+        name: 'westBridge',
+        curve: new THREE.CatmullRomCurve3(
+          Array.from({ length: 17 }, (_, i) => {
+            const t = i / 16;
+            const p = rStart.clone().lerp(rEnd, t);
+            p.y -= Math.sin(t * Math.PI) * sagDepth;
+            return p;
+          })
+        ),
+        fromIsland: 'main',
+        toIsland: 'west',
+        halfWidth: 0.78,
+        surfaceOffset: 0.06,
+      },
+      { name: 'northBridge', curve: northDeckCurve, fromIsland: 'main', toIsland: 'north', halfWidth: 0.92, surfaceOffset: 0.17 },
+      {
+        name: 'footBridge',
+        curve: new THREE.CatmullRomCurve3(
+          Array.from({ length: 13 }, (_, i) => {
+            const u = i / 12;
+            const t = u * 2 - 1; // -1 .. 1
+            const lx = t * 1.95;
+            const ly = Math.cos(t * Math.PI * 0.5) * 0.26;
+            return new THREE.Vector3(
+              fx + Math.cos(-0.15) * lx,
+              1.92 + ly,
+              fz - Math.sin(-0.15) * lx
+            );
+          })
+        ),
+        fromIsland: 'main',
+        toIsland: 'main',
+        halfWidth: 0.68,
+        surfaceOffset: 0.08,
+      },
+    ],
   };
 }

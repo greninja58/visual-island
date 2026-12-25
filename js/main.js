@@ -192,6 +192,7 @@ const wildlife = createAnimalSystem({
   getActiveFires: () => elements.getActiveFires(),
   solidObstacles: [...arch.solidCylinders, ...trunkColliders, ...obstacleColliders],
   trees: groundableProps,
+  bridges: arch.walkableBridges,
   campfirePos: arch.campfireWorldPos,
   audio,
 });

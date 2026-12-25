@@ -129,9 +129,9 @@ export function buildSpanArchConnector({
 
   addRibbonBox(deckWidth, deckThickness, 0.0, 0.0, stoneMat, 1.4, 0.42);
   for (const side of [-1, 1]) {
-    addRibbonBox(0.18, 0.42, 0.34, side * (deckWidth * 0.5 - 0.08), darkStoneMat, 0.8, 0.45);
+    addRibbonBox(0.18, 0.36, 0.32, side * (deckWidth * 0.5 - 0.08), darkStoneMat, 0.8, 0.45);
     // Decorative stone coping cap along the parapet wall
-    addRibbonBox(0.24, 0.08, 0.56, side * (deckWidth * 0.5 - 0.08), stoneMat, 0.9, 0.45);
+    addRibbonBox(0.24, 0.08, 0.52, side * (deckWidth * 0.5 - 0.08), stoneMat, 0.9, 0.45);
   }
 
   // Structural constraint: clamp rib end drop strictly inside abutment pier height
@@ -153,13 +153,13 @@ export function buildSpanArchConnector({
     group.add(rib);
   }
 
-  // Grounded abutment piers enclosing both socket ends and rib terminations
+  // Grounded abutment piers enclosing both socket ends and rib terminations (top sits flush beneath deck!)
   for (const pt of [start, end]) {
     const pier = new THREE.Mesh(
       new THREE.BoxGeometry(deckWidth + 0.2, pierHeight, 1.15),
       darkStoneMat
     );
-    pier.position.set(pt.x, pt.y - pierHeight * 0.38, pt.z);
+    pier.position.set(pt.x, pt.y - pierHeight * 0.5 - 0.04, pt.z);
     pier.rotation.y = yaw;
     pier.castShadow = true;
     pier.receiveShadow = true;

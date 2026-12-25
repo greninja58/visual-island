@@ -363,11 +363,11 @@ export async function createPhysicsWorld({
     () => spawnOrb(islandOffsets.east.x - 2.4, islandOffsets.east.y + 4.4, islandOffsets.east.z + 2.8, 0.38, 1),
     // Relic 2: BLOOM (rose quartz) — cleans scorch ash & bursts spring petals!
     () => spawnOrb(islandOffsets.west.x + 3.6, islandOffsets.west.y + 4.4, islandOffsets.west.z + 2.4, 0.38, 2),
-    () => spawnBoulder(11.8, sampleMainTopHeight(11.8, 8.2) + 2.2, 8.2, 0.42),
+    () => spawnBoulder(10.6, sampleMainTopHeight(10.6, 8.8) + 0.85, 8.8, 0.40),
     () => spawnCrate(-13.6, sampleMainTopHeight(-13.6, 10.6) + 2.5, 10.6, 0.6),
     () => spawnCrate(islandOffsets.west.x + 4.4, islandOffsets.west.y + 4.4, islandOffsets.west.z + 3.6, 0.64),
     () => spawnBarrel(islandOffsets.west.x + 5.2, islandOffsets.west.y + 4.5, islandOffsets.west.z + 2.8, 0.32, 0.7),
-    () => spawnBoulder(islandOffsets.north.x + 2.6, islandOffsets.north.y + 4.8, islandOffsets.north.z + 2.8, 0.44),
+    () => spawnBoulder(islandOffsets.north.x + 2.6, islandOffsets.north.y + 2.5, islandOffsets.north.z + 2.8, 0.44),
   ];
   for (const fn of initialDrops) fn();
 
@@ -443,13 +443,14 @@ export async function createPhysicsWorld({
     move.y = 0;
     if (move.lengthSq() > 1e-4) move.normalize().multiplyScalar(moveSpeed * dt);
 
-    // 3-ray whisker wall collision + smooth tangent wall sliding (never clips or dead-stops!)
+    // 3-ray whisker wall collision + smooth tangent wall sliding
+    // Ignore walkable slopes (hit.normal.y >= 0.55) so arched bridges & hills are always climbable!
     const len = move.length();
     if (len > 1e-5) {
       const dir = move.clone().divideScalar(len);
       const bodyRadius = 0.55;
-      const chestY = player.pos.y - 0.55;
-      const kneeY = player.pos.y - 1.15;
+      const chestY = player.pos.y - 0.52;
+      const kneeY = player.pos.y - 0.90;
       const testAngles = [0, 0.52, -0.52];
       let blockedHit = null;
       for (const ang of testAngles) {
@@ -457,7 +458,7 @@ export async function createPhysicsWorld({
         for (const ty of [chestY, kneeY]) {
           const ray = new RAPIER.Ray({ x: player.pos.x, y: ty, z: player.pos.z }, { x: d.x, y: 0, z: d.z });
           const hit = world.castRayAndGetNormal(ray, len + bodyRadius, true, undefined, undefined, undefined, undefined, (c) => staticHandles.has(c.handle));
-          if (hit && (!blockedHit || hit.timeOfImpact < blockedHit.timeOfImpact)) {
+          if (hit && hit.normal.y < 0.55 && (!blockedHit || hit.timeOfImpact < blockedHit.timeOfImpact)) {
             blockedHit = hit;
           }
         }
@@ -476,8 +477,8 @@ export async function createPhysicsWorld({
           if (slideLen > 1e-5) {
             const sd = move.clone().divideScalar(slideLen);
             const sRay = new RAPIER.Ray({ x: player.pos.x, y: chestY, z: player.pos.z }, { x: sd.x, y: 0, z: sd.z });
-            const sHit = world.castRay(sRay, slideLen + bodyRadius * 0.85, true, undefined, undefined, undefined, undefined, (c) => staticHandles.has(c.handle));
-            if (!sHit) {
+            const sHit = world.castRayAndGetNormal(sRay, slideLen + bodyRadius * 0.85, true, undefined, undefined, undefined, undefined, (c) => staticHandles.has(c.handle));
+            if (!sHit || sHit.normal.y >= 0.55) {
               player.pos.x += move.x;
               player.pos.z += move.z;
             }
@@ -486,7 +487,7 @@ export async function createPhysicsWorld({
       }
     }
 
-    // Vertical gravity + jump + forgiving step-up ground snap across trimeshes & bridges
+    // Vertical gravity + jump + smooth uphill/downhill ramp snap across trimeshes & curved bridges
     const g = lowG ? -5.0 : -22.0;
     if (input.jump && player.onGround) {
       player.velY = lowG ? 6.5 : 8.2;
@@ -495,18 +496,19 @@ export async function createPhysicsWorld({
     player.velY += g * dt;
     player.pos.y += player.velY * dt;
 
-    const downRay = new RAPIER.Ray({ x: player.pos.x, y: player.pos.y + 0.5, z: player.pos.z }, { x: 0, y: -1, z: 0 });
-    const gHit = world.castRay(downRay, player.eyeHeight + 2.2, true, undefined, undefined, undefined, undefined, (c) => staticHandles.has(c.handle));
+    const downRay = new RAPIER.Ray({ x: player.pos.x, y: player.pos.y + 0.75, z: player.pos.z }, { x: 0, y: -1, z: 0 });
+    const gHit = world.castRay(downRay, player.eyeHeight + 2.6, true, undefined, undefined, undefined, undefined, (c) => staticHandles.has(c.handle));
     if (gHit) {
-      const groundY = player.pos.y + 0.5 - gHit.timeOfImpact;
+      const groundY = player.pos.y + 0.75 - gHit.timeOfImpact;
       const desiredEyeY = groundY + player.eyeHeight;
-      if (player.pos.y <= desiredEyeY + 0.45 && player.velY <= 0) {
-        player.pos.y = desiredEyeY;
+      if (player.pos.y <= desiredEyeY + 0.55 && player.velY <= 0.1) {
+        player.pos.y = THREE.MathUtils.lerp(player.pos.y, desiredEyeY, Math.min(1, dt * 24));
+        if (Math.abs(player.pos.y - desiredEyeY) < 0.04) player.pos.y = desiredEyeY;
         player.velY = 0;
         player.onGround = true;
-      } else if (player.onGround && Math.abs(player.pos.y - desiredEyeY) < 0.75) {
-        // Gentle downward slope follow so walking down hills never bounces
-        player.pos.y = THREE.MathUtils.lerp(player.pos.y, desiredEyeY, Math.min(1, dt * 16));
+      } else if (player.onGround && Math.abs(player.pos.y - desiredEyeY) < 0.95) {
+        // Glue smoothly going down arched bridges & slopes without bouncing
+        player.pos.y = THREE.MathUtils.lerp(player.pos.y, desiredEyeY, Math.min(1, dt * 18));
       }
     } else {
       player.onGround = false;

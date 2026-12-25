@@ -195,7 +195,7 @@ function buildSculptedIslandMesh({
         const overhang = v < 0.24 ? Math.sin((v / 0.24) * Math.PI) * 0.12 : 0;
         const ledgeStep = Math.sin(v * Math.PI * 4.0 + seed) * 0.045 * env;
         const cragNoise = (fbm3(Math.cos(a) * 1.9 + seed, v * 3.1, Math.sin(a) * 1.9, 4, seed + 13) - 0.5) * 0.36 * env;
-        const ridgedCrag = (ridged2(a * 1.8 + v * 0.9, v * 2.5 + seed, 3, seed + 37) - 0.45) * 0.2 * env;
+        const ridgedCrag = (ridged2(Math.cos(a) * 1.8 + v * 0.9 + seed, Math.sin(a) * 1.8 + v * 2.5, 3, seed + 37) - 0.45) * 0.2 * env;
 
         const rScale = Math.max(0.04, taper + overhang + ledgeStep + cragNoise + ridgedCrag);
         const r = baseR * rScale * (1.0 - Math.pow(v, 3.0) * 0.88);
@@ -313,7 +313,7 @@ export function buildIslandSystem(sharedUniforms) {
   group.add(westIsland);
 
   // 4. Spacious North Bell-Arch Outpost Crag (2x area!)
-  const northOffset = new THREE.Vector3(-3.2, 3.8, -38.8);
+  const northOffset = new THREE.Vector3(-3.2, 1.95, -38.8);
   const northIsland = buildSculptedIslandMesh({
     radiusFn: northRadiusAt,
     topHeightFn: sampleNorthTopHeight,
@@ -489,7 +489,7 @@ export function buildIslandSystem(sharedUniforms) {
     rock.castShadow = true;
     rock.receiveShadow = true;
     group.add(rock);
-    obstacleColliders.push({ pos: new THREE.Vector3(bx, by + scale * 0.22, bz), radius: scale * 0.55 });
+    obstacleColliders.push({ pos: new THREE.Vector3(bx, by + scale * 0.12, bz), radius: scale * 0.42 });
   }
 
   const colliderMeshes = [mainIsland, shrineIsland, westIsland, northIsland, southEastIsland, ...shardMeshes];

@@ -28,10 +28,12 @@ import {
 //     - 3 Tarn Pond Ducks (duck.glb: textured waterfowl paddling along the wide winding tarn)
 //
 //   Decoupled FSM + Steering AI:
-//     wander | seek_water | drink | play_prop | survey_graze | flee_fire | storm_run
+//     Land: wander | sniff | dig | sit | sleep | seek_water | drink | play_prop | greet_animal | visit_campfire | survey_graze | flee_fire | storm_run
+//     Duck: swim | preen | sleep_float | dabble
 //   Full world integration:
-//     - Terrain height + slope grounding (zero floating feet!)
-//     - Elementals (flees fire, seeks water when thirsty, snow-dusted in Winter, wet in Monsoon)
+//     - Terrain height + slope grounding + cozy belly-sink rest/sleep poses (zero floating feet!)
+//     - Pooled earth/snow/pollen/breath particle emitter for digging, sniffing & cold-air sleep wisps
+//     - Elementals (flees fire, warms near campfire at night/winter, seeks water, snow-dusted, wet in Monsoon)
 //     - Rapier3D prop interaction (curious foxes/horses bump & push dynamic crates/orbs!)
 //     - 3D HRTF Spatial Audio calls (yip, whinny, quack positioned at live world coords)
 //     - Zero per-frame heap allocations!
@@ -89,12 +91,39 @@ function makeSpiritHaloMesh() {
   return ring;
 }
 
+export const ANIMAL_STATE_LABELS = {
+  wander: 'Wandering',
+  sniff: 'Sniffing',
+  dig: 'Digging',
+  sit: 'Sitting',
+  sleep: 'Sleeping',
+  seek_shelter: 'Seeking Shelter',
+  shelter_rest: 'Sheltered',
+  huddle_storm: 'Bracing Storm',
+  shade_rest: 'Resting in Shade',
+  seek_water: 'Heading to Water',
+  drink: 'Drinking',
+  play_prop: 'Playing',
+  greet_animal: 'Greeting',
+  visit_campfire: 'Warming Up',
+  survey_graze: 'Grazing',
+  flee_fire: 'Fleeing Fire',
+  storm_run: 'Galloping',
+  swim: 'Swimming',
+  preen: 'Preening',
+  sleep_float: 'Napping',
+  dabble: 'Foraging',
+};
+
 export function createAnimalSystem({
   parentGroup,
   islandOffsets,
   sharedUniforms,
   getDynamicBodies,
   getActiveFires,
+  solidObstacles = [],
+  trees = [],
+  campfirePos = null,
   audio,
 }) {
   const rng = mulberry32(771239);
@@ -108,6 +137,210 @@ export function createAnimalSystem({
   // Shared wake ripple ring geometry for paddling ducks
   const wakeGeo = new THREE.RingGeometry(0.22, 0.30, 18);
   wakeGeo.rotateX(-Math.PI * 0.5);
+
+  // Pooled 3D particle system for animal digging clods, sniffing pollen motes & sleeping breath wisps!
+  const PARTICLE_COUNT = 96;
+  const pPos = new Float32Array(PARTICLE_COUNT * 3);
+  const pCol = new Float32Array(PARTICLE_COUNT * 3);
+  const pVel = new Float32Array(PARTICLE_COUNT * 3);
+  const pLife = new Float32Array(PARTICLE_COUNT);
+  const pMaxLife = new Float32Array(PARTICLE_COUNT);
+  const pGrav = new Float32Array(PARTICLE_COUNT);
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    pPos[i * 3 + 1] = -999;
+    pMaxLife[i] = 1;
+  }
+  const pGeo = new THREE.BufferGeometry();
+  pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+  pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
+  const pCanvas = document.createElement('canvas');
+  pCanvas.width = 64; pCanvas.height = 64;
+  const pCtx = pCanvas.getContext('2d');
+  const pGrad = pCtx.createRadialGradient(32, 32, 4, 32, 32, 30);
+  pGrad.addColorStop(0, 'rgba(255,255,255,1)');
+  pGrad.addColorStop(0.55, 'rgba(255,255,255,0.78)');
+  pGrad.addColorStop(1, 'rgba(255,255,255,0)');
+  pCtx.fillStyle = pGrad;
+  pCtx.fillRect(0, 0, 64, 64);
+  const pSpriteTex = new THREE.CanvasTexture(pCanvas);
+  const pMat = new THREE.PointsMaterial({
+    size: 0.16,
+    map: pSpriteTex,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.74,
+    depthWrite: false,
+    sizeAttenuation: true,
+  });
+  const animalParticles = new THREE.Points(pGeo, pMat);
+  animalParticles.frustumCulled = false;
+  group.add(animalParticles);
+  let pCursor = 0;
+  function emitParticle(x, y, z, vx, vy, vz, r, g, b, life = 0.65, grav = 9.0) {
+    const i = pCursor;
+    pCursor = (pCursor + 1) % PARTICLE_COUNT;
+    const i3 = i * 3;
+    pPos[i3] = x; pPos[i3 + 1] = y; pPos[i3 + 2] = z;
+    pVel[i3] = vx; pVel[i3 + 1] = vy; pVel[i3 + 2] = vz;
+    pCol[i3] = r; pCol[i3 + 1] = g; pCol[i3 + 2] = b;
+    pLife[i] = life;
+    pMaxLife[i] = life;
+    pGrav[i] = grav;
+  }
+
+  // ---- Pooled Sculpted 3D Dug-Soil Holes & Loose-Earth Rim Mounds ----
+  function makeDugPitTexture() {
+    const size = 256;
+    const c = document.createElement('canvas');
+    c.width = size; c.height = size;
+    const ctx = c.getContext('2d');
+    const hRng = mulberry32(5519);
+    // Deep ambient-shadow center -> churned dark loam -> transparent feathered edge
+    const g = ctx.createRadialGradient(size * 0.5, size * 0.5, 8, size * 0.5, size * 0.5, size * 0.48);
+    g.addColorStop(0.0, 'rgba(18, 11, 7, 0.98)');
+    g.addColorStop(0.42, 'rgba(46, 29, 17, 0.96)');
+    g.addColorStop(0.70, 'rgba(78, 52, 30, 0.85)');
+    g.addColorStop(0.90, 'rgba(94, 66, 38, 0.35)');
+    g.addColorStop(1.0, 'rgba(94, 66, 38, 0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(size * 0.5, size * 0.5, size * 0.49, 0, Math.PI * 2);
+    ctx.fill();
+    // Organic soil granules & churned root specks inside the hollow
+    for (let i = 0; i < 220; i++) {
+      const a = hRng() * Math.PI * 2;
+      const r = Math.sqrt(hRng()) * size * 0.40;
+      const x = size * 0.5 + Math.cos(a) * r;
+      const y = size * 0.5 + Math.sin(a) * r;
+      const s = 1.5 + hRng() * 4.2;
+      ctx.fillStyle = hRng() > 0.45 ? 'rgba(116, 82, 48, 0.32)' : 'rgba(24, 15, 9, 0.45)';
+      ctx.beginPath();
+      ctx.ellipse(x, y, s, s * 0.7, hRng() * Math.PI, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  const MAX_HOLES = 12;
+  const dugPitTex = makeDugPitTexture();
+  const dugPitGeo = new THREE.PlaneGeometry(0.92, 0.92);
+  dugPitGeo.rotateX(-Math.PI * 0.5);
+  const dugRimGeo = new THREE.TorusGeometry(0.32, 0.088, 7, 18);
+  dugRimGeo.rotateX(Math.PI * 0.5);
+  const dPos = dugRimGeo.attributes.position;
+  for (let vi = 0; vi < dPos.count; vi++) {
+    const vx = dPos.getX(vi), vy = dPos.getY(vi), vz = dPos.getZ(vi);
+    const n = 0.90 + 0.15 * Math.sin(vx * 6.5 + vz * 5.0) * Math.cos(vz * 7.0 - vy * 4.0);
+    dPos.setXYZ(vi, vx * n, vy * (0.48 + 0.24 * Math.sin(vx * 5.5 + vz * 4.5)), vz * n);
+  }
+  dugRimGeo.computeVertexNormals();
+  const clodGeo = new THREE.DodecahedronGeometry(0.055, 0);
+
+  const dugHoles = [];
+  const _holeBaseDry = new THREE.Color(0x6e4a2b);
+  const _holeWet = new THREE.Color(0x3a2617);
+  const _holeSnow = new THREE.Color(0xc8d2da);
+  const _holeCol = new THREE.Color();
+
+  function createDugHoleSlot() {
+    const hg = new THREE.Group();
+    hg.visible = false;
+    const pitMat = new THREE.MeshStandardMaterial({
+      map: dugPitTex,
+      transparent: true,
+      opacity: 0.96,
+      roughness: 0.94,
+      metalness: 0.0,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const pit = new THREE.Mesh(dugPitGeo, pitMat);
+    pit.position.y = 0.032;
+    pit.receiveShadow = true;
+    hg.add(pit);
+
+    const rimMat = new THREE.MeshStandardMaterial({
+      color: 0x6e4a2b,
+      roughness: 0.95,
+      metalness: 0.02,
+    });
+    const rim = new THREE.Mesh(dugRimGeo, rimMat);
+    rim.position.y = 0.015;
+    rim.receiveShadow = true;
+    rim.castShadow = true;
+    hg.add(rim);
+
+    // 4 scattered overturned soil clods beside the pit lip
+    const clodAngs = [0.4, 1.9, 3.6, 5.1];
+    for (const ca of clodAngs) {
+      const clod = new THREE.Mesh(clodGeo, rimMat);
+      const r = 0.38 + (ca % 0.5) * 0.25;
+      clod.position.set(Math.cos(ca) * r, 0.032, Math.sin(ca) * r);
+      clod.scale.set(1.2, 0.72, 1.0);
+      clod.castShadow = true;
+      clod.receiveShadow = true;
+      hg.add(clod);
+    }
+
+    group.add(hg);
+    return {
+      group: hg,
+      pitMat,
+      rimMat,
+      active: false,
+      x: 0,
+      z: 0,
+      y: 0,
+      depth: 0,    // grows 0 -> 1 while animal digs
+      life: 0,     // lingers at 1.0, slowly heals -> 0
+    };
+  }
+  for (let hi = 0; hi < MAX_HOLES; hi++) dugHoles.push(createDugHoleSlot());
+
+  function digOrDeepenHole(wx, wz, info, growAmt, yaw) {
+    // Reuse existing nearby hole within 1.15m so digging repeatedly widens the real hole!
+    let slot = null;
+    let bestD = 1.15;
+    for (let hi = 0; hi < dugHoles.length; hi++) {
+      const h = dugHoles[hi];
+      if (!h.active) continue;
+      const d = Math.hypot(h.x - wx, h.z - wz);
+      if (d < bestD) { bestD = d; slot = h; }
+    }
+    if (!slot) {
+      // Find inactive slot or recycle the most-healed/oldest hole
+      slot = dugHoles.find((h) => !h.active);
+      if (!slot) {
+        slot = dugHoles.reduce((a, b) => (a.life < b.life ? a : b));
+      }
+      const lx = wx - info.offset.x;
+      const lz = wz - info.offset.z;
+      const gy = info.offset.y + info.topH(lx, lz);
+      const gxPlus = info.offset.y + info.topH(lx + 0.3, lz);
+      const gzPlus = info.offset.y + info.topH(lx, lz + 0.3);
+      slot.active = true;
+      slot.x = wx;
+      slot.z = wz;
+      slot.y = gy;
+      slot.depth = 0.22;
+      slot.life = 1.0;
+      slot.group.position.set(wx, gy, wz);
+      slot.group.rotation.set(
+        Math.atan2(gy - gzPlus, 0.3) * 0.75,
+        yaw,
+        Math.atan2(gxPlus - gy, 0.3) * 0.75
+      );
+      slot.group.visible = true;
+    }
+    slot.depth = Math.min(1.0, slot.depth + growAmt);
+    slot.life = 1.0;
+    const sc = 0.38 + slot.depth * 0.78;
+    slot.group.scale.set(sc, 0.45 + slot.depth * 0.85, sc);
+  }
 
   function islandSampler(islandName) {
     if (islandName === 'east') {
@@ -134,30 +367,186 @@ export function createAnimalSystem({
     };
   }
 
-  function pickLandGoal(islandInfo, preferSide = 0, avoidPavilion = true) {
-    for (let attempt = 0; attempt < 24; attempt++) {
+  // Fast dry-land & obstacle collision helpers (keeps EVERY animal strictly dry and out of trees/boulders/pillars!)
+  function isInMainWater(lx, lz) {
+    if (lz > STREAM_START_Z + 0.3 && Math.abs(lx - streamCenterX(lz)) < streamHalfWidth(lz) * 1.02) return true;
+    return sampleMainTopHeight(lx, lz) < WATER_LEVEL + 0.16;
+  }
+
+  function isBlockedByObstacle(wx, wz, animalR, ignoreDist = 0) {
+    for (let oi = 0; oi < solidObstacles.length; oi++) {
+      const ob = solidObstacles[oi];
+      const ox = ob.pos.x, oz = ob.pos.z;
+      const r = (ob.radius ?? 0.5) + animalR + ignoreDist;
+      const dx = wx - ox, dz = wz - oz;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
+  }
+
+  // ---- Natural Shelter Registry (West Orchard Tea Gazebo shed, Windmill porch eave, & healthy leafy tree canopies!) ----
+  const gazeboShelter = {
+    x: islandOffsets.west.x - 0.5,
+    z: islandOffsets.west.z - 0.3,
+    roofR: 3.15,
+    islandOffset: islandOffsets.west,
+    kind: 'gazebo',
+  };
+  const pavilionEaveShelter = {
+    x: PAVILION_POS.x + 2.4,
+    z: PAVILION_POS.z + 2.6,
+    roofR: 2.35,
+    islandOffset: new THREE.Vector3(0, 0, 0),
+    kind: 'shed',
+  };
+
+  function isHealthyLeafyTree(t, fires) {
+    if (!t || t.kind !== 'tree' || !t.obj) return false;
+    const ud = t.obj.userData;
+    if (ud?.canopyMesh && ud.canopyMesh.visible === false) return false;
+    const g = ud?.canopyMat?.uniforms?.uGrow?.value;
+    if (typeof g === 'number' && g < 0.65) return false;
+    const tx = t.obj.position.x, tz = t.obj.position.z;
+    for (let fi = 0; fi < fires.length; fi++) {
+      if (Math.hypot(tx - fires[fi].x, tz - fires[fi].z) < 5.0) return false;
+    }
+    return true;
+  }
+
+  function getShelterStatus(wx, wz, info, fires) {
+    // 1. Check roofed Tea Gazebo shed (West Orchard)
+    if (info.offset.distanceTo(gazeboShelter.islandOffset) < 1.0) {
+      if (Math.hypot(wx - gazeboShelter.x, wz - gazeboShelter.z) <= gazeboShelter.roofR) {
+        return { sheltered: true, kind: 'gazebo' };
+      }
+    }
+    // 2. Check Windmill porch eave shelter (Main Island)
+    if (info.offset.lengthSq() < 0.1) {
+      if (Math.hypot(wx - pavilionEaveShelter.x, wz - pavilionEaveShelter.z) <= pavilionEaveShelter.roofR) {
+        return { sheltered: true, kind: 'shed' };
+      }
+    }
+    // 3. Check healthy unburned leafy tree canopies on the same island
+    for (let ti = 0; ti < trees.length; ti++) {
+      const t = trees[ti];
+      if (!isHealthyLeafyTree(t, fires)) continue;
+      if (t.islandCenter && t.islandCenter.distanceTo(info.offset) > 1.5) continue;
+      const d = Math.hypot(wx - t.obj.position.x, wz - t.obj.position.z);
+      if (d <= 2.95) return { sheltered: true, kind: 'tree' };
+    }
+    return { sheltered: false, kind: null };
+  }
+
+  function findNearestShelterSpot(a, fires, { preferSolidShed = false, shadeOnly = false } = {}) {
+    const info = a.info;
+    const animalR = a.colRadius ?? 0.65;
+    let best = null;
+    let bestScore = Infinity;
+
+    function considerCandidate(cx, cz, standDist, kind) {
+      if (shadeOnly && kind !== 'tree') return;
+      // On main island, prefer shelters on the animal's own dry side of the tarn
+      if (info.offset.lengthSq() < 0.1 && cz > STREAM_START_Z + 0.5) {
+        const sSide = Math.sign(cx - streamCenterX(cz));
+        if (a.side && sSide !== a.side) return;
+      }
+      const d = Math.hypot(cx - a.pos.x, cz - a.pos.z);
+      // During Typhoon, solid stone/wood sheds win decisively over swaying trees!
+      const isSolid = kind === 'gazebo' || kind === 'shed';
+      const score = preferSolidShed ? (isSolid ? d : d + 40.0) : d;
+      if (score >= bestScore) return;
+      // Pick dry unobstructed standing spot right beneath the canopy/roof!
+      for (let k = 0; k < 8; k++) {
+        const ang = (k / 8) * Math.PI * 2 + Math.atan2(a.pos.z - cz, a.pos.x - cx);
+        const sx = cx + Math.cos(ang) * standDist;
+        const sz = cz + Math.sin(ang) * standDist;
+        if (info.offset.lengthSq() < 0.1 && isInMainWater(sx, sz)) continue;
+        if (isBlockedByObstacle(sx, sz, animalR, 0.1)) continue;
+        best = { x: sx, z: sz, kind };
+        bestScore = score;
+        return;
+      }
+    }
+
+    if (info.offset.distanceTo(gazeboShelter.islandOffset) < 1.0) {
+      considerCandidate(gazeboShelter.x, gazeboShelter.z, 1.45, 'gazebo');
+    }
+    if (info.offset.lengthSq() < 0.1) {
+      considerCandidate(pavilionEaveShelter.x, pavilionEaveShelter.z, 1.35, 'shed');
+    }
+    for (let ti = 0; ti < trees.length; ti++) {
+      const t = trees[ti];
+      if (!isHealthyLeafyTree(t, fires)) continue;
+      if (t.islandCenter && t.islandCenter.distanceTo(info.offset) > 1.5) continue;
+      const trunkR = t.radius ?? 0.45;
+      considerCandidate(t.obj.position.x, t.obj.position.z, trunkR + animalR + 0.48, 'tree');
+    }
+    return best;
+  }
+
+  function pushOutOfObstacles(pos, animalR) {
+    for (let pass = 0; pass < 2; pass++) {
+      for (let oi = 0; oi < solidObstacles.length; oi++) {
+        const ob = solidObstacles[oi];
+        const dx = pos.x - ob.pos.x;
+        const dz = pos.z - ob.pos.z;
+        const minR = (ob.radius ?? 0.5) + animalR;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < minR * minR) {
+          const d = Math.max(0.001, Math.sqrt(dSq));
+          pos.x = ob.pos.x + (dx / d) * minR;
+          pos.z = ob.pos.z + (dz / d) * minR;
+        }
+      }
+    }
+  }
+
+  function pushOutOfWater(pos, sideHint = 1) {
+    const z = pos.z;
+    if (z <= STREAM_START_Z + 0.25) return false;
+    const cx = streamCenterX(z);
+    const hw = streamHalfWidth(z) * 1.08;
+    const dx = pos.x - cx;
+    const inChannel = Math.abs(dx) < hw;
+    const tooLow = sampleMainTopHeight(pos.x, z) < WATER_LEVEL + 0.16;
+    if (inChannel || tooLow) {
+      const side = Math.abs(dx) > 0.08 ? Math.sign(dx) : (sideHint || 1);
+      pos.x = cx + side * (hw + 0.18);
+      if (sampleMainTopHeight(pos.x, z) < WATER_LEVEL + 0.18) {
+        pos.x = cx + side * (hw + 0.95);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function pickLandGoal(islandInfo, preferSide = 0, avoidPavilion = true, animalR = 0.72) {
+    for (let attempt = 0; attempt < 36; attempt++) {
       const a = rng() * Math.PI * 2;
       const maxR = islandInfo.radiusAt(a) - islandInfo.safePad;
-      const dist = 2.6 + Math.sqrt(rng()) * Math.max(1.5, maxR - 2.6);
+      const dist = 2.8 + Math.sqrt(rng()) * Math.max(1.5, maxR - 2.8);
       const lx = Math.cos(a) * dist;
       const lz = Math.sin(a) * dist;
+      const wx = islandInfo.offset.x + lx;
+      const wz = islandInfo.offset.z + lz;
       if (islandInfo.offset.lengthSq() < 0.1) {
-        if (avoidPavilion && Math.hypot(lx - PAVILION_POS.x, lz - PAVILION_POS.z) < 5.5) continue;
-        // Keep land animals mostly out of deep tarn center
-        if (lz > STREAM_START_Z + 1.5 && Math.abs(lx - streamCenterX(lz)) < streamHalfWidth(lz) * 0.85) continue;
+        if (avoidPavilion && Math.hypot(lx - PAVILION_POS.x, lz - PAVILION_POS.z) < 5.8) continue;
+        if (isInMainWater(lx, lz)) continue;
         if (preferSide !== 0 && Math.sign(lx - streamCenterX(lz)) !== preferSide) continue;
       }
-      return { x: islandInfo.offset.x + lx, z: islandInfo.offset.z + lz };
+      if (isBlockedByObstacle(wx, wz, animalR, 0.55)) continue;
+      return { x: wx, z: wz };
     }
-    return { x: islandInfo.offset.x + 8.5, z: islandInfo.offset.z + 6.5 };
+    return { x: islandInfo.offset.x + (preferSide < 0 ? -9.5 : 9.5), z: islandInfo.offset.z + 6.5 };
   }
 
   function pickWaterBankGoal(currentX) {
-    const z = STREAM_START_Z + 4.0 + rng() * 22.0;
+    const z = STREAM_START_Z + 4.5 + rng() * 20.0;
     const cx = streamCenterX(z);
     const hw = streamHalfWidth(z);
     const side = currentX >= cx ? 1 : -1;
-    return { x: cx + side * (hw * 1.12), z };
+    const wx = cx + side * (hw * 1.18 + 0.25);
+    return { x: wx, z };
   }
 
   function pickDuckPoint() {
@@ -220,9 +609,18 @@ export function createAnimalSystem({
       }
 
       const info = islandSampler(sp.island);
-      const gy = info.offset.y + info.topH(sp.x - info.offset.x, sp.z - info.offset.z);
-      root.position.set(sp.x, gy, sp.z);
+      const spawnPos = new THREE.Vector3(sp.x, 0, sp.z);
+      pushOutOfObstacles(spawnPos, 0.72);
+      if (sp.island === 'main') pushOutOfWater(spawnPos, sp.side);
+      const gy = info.offset.y + info.topH(spawnPos.x - info.offset.x, spawnPos.z - info.offset.z);
+      root.position.set(spawnPos.x, gy, spawnPos.z);
       group.add(root);
+
+      // Cache real skeletal bone references so digging, sitting, sleeping & sniffing animate REAL limbs!
+      const bones = {};
+      model.traverse((node) => {
+        if (node.isBone || node.name.startsWith('b_')) bones[node.name] = node;
+      });
 
       const mixer = new THREE.AnimationMixer(model);
       const clips = {};
@@ -234,10 +632,13 @@ export function createAnimalSystem({
       const animal = {
         species: 'fox',
         name: sp.name,
+        label: sp.name === 'RedFoxEast' ? 'Red Fox' : sp.name === 'RedFoxWest' ? 'Ember Fox' : sp.name === 'Kitsune' ? 'Kitsune' : 'Silver Fox',
         spirit: sp.spirit,
         halo,
         root,
         model,
+        bones,
+        colRadius: 0.56,
         mats,
         info,
         side: sp.side,
@@ -247,15 +648,22 @@ export function createAnimalSystem({
         speed: 0,
         state: 'wander',
         stateTimer: 2 + rng() * 4,
-        goal: pickLandGoal(info, sp.side),
+        goal: pickLandGoal(info, sp.side, true, 0.65),
         thirst: rng() * 0.4,
+        energy: 0.55 + rng() * 0.4,
         curiosity: 0.4 + rng() * 0.5,
         callCooldown: 6 + rng() * 14,
         bumpCooldown: 0,
+        fxTimer: 0,
+        poseSink: 0,
+        posePitch: 0,
+        poseRoll: 0,
+        boneWeights: { dig: 0, sit: 0, sleep: 0, sniff: 0 },
         clips,
         activeClip: null,
         phase: rng() * Math.PI * 2,
         baseScaleY: normScale * sp.sc,
+        baseScale: normScale * sp.sc,
       };
       playFoxClip(animal, 'Walk');
       animals.push(animal);
@@ -299,8 +707,11 @@ export function createAnimalSystem({
       const root = new THREE.Group();
       root.add(model);
       const info = islandSampler('main');
-      const gy = info.topH(sp.x, sp.z);
-      root.position.set(sp.x, gy, sp.z);
+      const spawnPos = new THREE.Vector3(sp.x, 0, sp.z);
+      pushOutOfObstacles(spawnPos, 1.15);
+      pushOutOfWater(spawnPos, sp.side);
+      const gy = info.topH(spawnPos.x, spawnPos.z);
+      root.position.set(spawnPos.x, gy, spawnPos.z);
       group.add(root);
 
       const mixer = new THREE.AnimationMixer(model);
@@ -316,8 +727,10 @@ export function createAnimalSystem({
       animals.push({
         species: 'horse',
         name: sp.name,
+        label: sp.name === 'ChestnutHorse' ? 'Chestnut' : 'Palomino',
         root,
         model,
+        colRadius: 0.96,
         mats,
         info,
         side: sp.side,
@@ -327,22 +740,29 @@ export function createAnimalSystem({
         speed: 0,
         state: 'wander',
         stateTimer: 4 + rng() * 5,
-        goal: pickLandGoal(info, sp.side),
+        goal: pickLandGoal(info, sp.side, true, 1.1),
         thirst: rng() * 0.4,
+        energy: 0.6 + rng() * 0.35,
         curiosity: 0.35 + rng() * 0.4,
         callCooldown: 10 + rng() * 18,
         bumpCooldown: 0,
+        fxTimer: 0,
+        poseSink: 0,
+        posePitch: 0,
+        poseRoll: 0,
+        baseModelY: -minY * normScale * sp.sc,
+        baseScale: normScale * sp.sc,
         action,
         phase: rng() * Math.PI * 2,
       });
     }
   });
 
-  // ---- 3. Load & Spawn 3 Tarn Pond Ducks (natural warm wild-duck plumage tint!) ----
+  // ---- 3. Load & Spawn 3 Tarn Pond Ducks (duck.glb has internal 0.01 node matrix -> 1.65m native length!) ----
   loader.load('./assets/duck.glb', (gltf) => {
     const tpl = gltf.scene;
-    const normScale = 0.65 / 165.5;
-    const minY = 9.93;
+    const normScale = 0.74 / 1.65;
+    const minY = 0.0993;
 
     for (let i = 0; i < 3; i++) {
       const model = tpl.clone(true);
@@ -360,9 +780,11 @@ export function createAnimalSystem({
         }
       });
       // Duck.glb faces +X; rotate -PI/2 so its beak leads cleanly along +Z forward!
-      model.scale.setScalar(normScale * (0.9 + rng() * 0.22));
+      // Float proudly ON TOP of the water surface so plumage & beak stay crisp above ripples
+      const dScale = normScale * (0.94 + rng() * 0.18);
+      model.scale.setScalar(dScale);
       model.rotation.y = -Math.PI * 0.5;
-      model.position.y = -minY * normScale - 0.14;
+      model.position.y = -minY * dScale - 0.08;
 
       const root = new THREE.Group();
       root.add(model);
@@ -384,6 +806,7 @@ export function createAnimalSystem({
       animals.push({
         species: 'duck',
         name: `PondDuck${i + 1}`,
+        label: `Duck ${i + 1}`,
         root,
         model,
         mats,
@@ -407,7 +830,17 @@ export function createAnimalSystem({
   const _wetTint = new THREE.Color(0x6b6058);
   const _snowTint = new THREE.Color(0xeaf2fa);
   const _tmpCol = new THREE.Color();
+  const _axisX = new THREE.Vector3(1, 0, 0);
+  const _axisY = new THREE.Vector3(0, 1, 0);
+  const _axisZ = new THREE.Vector3(0, 0, 1);
+  const _dq = new THREE.Quaternion();
   let lastWeatherSig = '';
+
+  function addBoneRot(bone, axis, angle) {
+    if (!bone || Math.abs(angle) < 0.001) return;
+    _dq.setFromAxisAngle(axis, angle);
+    bone.quaternion.multiply(_dq);
+  }
 
   function update(dt, elapsed, windStrength, weather = {}) {
     if (dt <= 0) return;
@@ -415,6 +848,45 @@ export function createAnimalSystem({
     const snow = weather.snow ?? 0;
     const storm = weather.storm ?? 0;
     const snowAccum = weather.snowAccum ?? 0;
+    const nightFactor = sharedUniforms?.uNightFactor?.value ?? 0;
+
+    // Step pooled animal particles (digging clods, sniff pollen, winter sleep breath wisps)
+    let pDirty = false;
+    for (let pi = 0; pi < PARTICLE_COUNT; pi++) {
+      if (pLife[pi] <= 0) continue;
+      pLife[pi] -= dt;
+      const i3 = pi * 3;
+      if (pLife[pi] <= 0) {
+        pPos[i3 + 1] = -999;
+      } else {
+        pVel[i3 + 1] -= pGrav[pi] * dt;
+        pPos[i3] += pVel[i3] * dt;
+        pPos[i3 + 1] += pVel[i3 + 1] * dt;
+        pPos[i3 + 2] += pVel[i3 + 2] * dt;
+      }
+      pDirty = true;
+    }
+    if (pDirty) pGeo.attributes.position.needsUpdate = true;
+
+    // Update dug-soil holes: gradually heal/fill in over time (4x faster in rain!) & match seasonal mud/snow tint
+    _holeCol.copy(_holeBaseDry).lerp(_holeWet, rain * 0.78).lerp(_holeSnow, snowAccum * 0.55);
+    const healRate = 0.0045 + rain * 0.018 + storm * 0.012 + snowAccum * 0.006;
+    for (let hi = 0; hi < dugHoles.length; hi++) {
+      const h = dugHoles[hi];
+      if (!h.active) continue;
+      h.life -= dt * healRate;
+      if (h.life <= 0.01) {
+        h.active = false;
+        h.group.visible = false;
+        continue;
+      }
+      const fade = Math.min(1.0, h.life * 1.6);
+      h.rimMat.color.copy(_holeCol);
+      h.rimMat.roughness = THREE.MathUtils.lerp(0.95, 0.34, rain * 0.78);
+      h.pitMat.opacity = 0.96 * fade;
+      const sc = (0.38 + h.depth * 0.78) * (0.45 + 0.55 * fade);
+      h.group.scale.set(sc, (0.45 + h.depth * 0.85) * fade, sc);
+    }
 
     for (const m of mixers) m.update(dt);
 
@@ -428,12 +900,13 @@ export function createAnimalSystem({
       const a = animals[i];
       a.callCooldown -= dt;
 
-      // Subtle elemental coat response (damp in Monsoon, frosted sheen in Winter!)
+      // Subtle elemental coat response (drier when tucked under a Gazebo shed or leafy tree canopy!)
       if (updateCoat && a.mats) {
+        const dryShield = a.sheltered ? 0.30 : 1.0;
         for (const cm of a.mats) {
-          _tmpCol.copy(cm.baseColor).lerp(_wetTint, rain * 0.28).lerp(_snowTint, snowAccum * 0.26);
+          _tmpCol.copy(cm.baseColor).lerp(_wetTint, rain * 0.28 * dryShield).lerp(_snowTint, snowAccum * 0.26 * dryShield);
           cm.mat.color.copy(_tmpCol);
-          cm.mat.roughness = THREE.MathUtils.lerp(cm.baseRough, 0.34, rain * 0.7);
+          cm.mat.roughness = THREE.MathUtils.lerp(cm.baseRough, 0.34, rain * 0.7 * dryShield);
         }
       }
 
@@ -466,8 +939,21 @@ export function createAnimalSystem({
 
         if (dist < 1.1 || a.stateTimer <= 0) {
           a.goal = pickDuckPoint();
-          a.stateTimer = 4 + rng() * 6;
-          if (rng() > 0.65) a.dipTimer = 1.4; // cute foraging dabble dip!
+          const rAct = rng();
+          if (nightFactor > 0.5 && rAct < 0.48) {
+            a.state = 'sleep_float';
+            a.stateTimer = 5.5 + rng() * 6.0;
+          } else if (rAct < 0.22) {
+            a.state = 'preen';
+            a.stateTimer = 2.8 + rng() * 2.5;
+          } else if (rAct < 0.48) {
+            a.state = 'dabble';
+            a.stateTimer = 2.2 + rng() * 1.5;
+            a.dipTimer = 1.6;
+          } else {
+            a.state = 'swim';
+            a.stateTimer = 4 + rng() * 6;
+          }
         }
 
         const wantX = dx + fleeX * 3.0;
@@ -476,23 +962,34 @@ export function createAnimalSystem({
         let diff = wantYaw - a.heading;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        a.heading += diff * Math.min(1, dt * 2.2);
+        if (a.state !== 'sleep_float' && a.state !== 'preen') {
+          a.heading += diff * Math.min(1, dt * 2.2);
+        }
 
-        const spd = (0.72 + storm * 0.45 + Math.hypot(fleeX, fleeZ) * 0.55) * (a.dipTimer > 0 ? 0.25 : 1.0);
+        const restingDuck = a.state === 'sleep_float' || a.state === 'preen';
+        const spd = restingDuck ? 0.08 : (0.72 + storm * 0.45 + Math.hypot(fleeX, fleeZ) * 0.55) * (a.dipTimer > 0 ? 0.25 : 1.0);
         const nx = a.pos.x + Math.sin(a.heading) * spd * dt;
         const nz = clamp(a.pos.z + Math.cos(a.heading) * spd * dt, STREAM_START_Z + 2.6, 20.5);
         const cx = streamCenterX(nz);
-        const hw = streamHalfWidth(nz) * 0.72;
+        const hw = streamHalfWidth(nz) * (storm > 0.55 ? 0.48 : 0.72); // ducks hug calmer inner tarn during Typhoon!
         a.pos.x = clamp(nx, cx - hw, cx + hw);
         a.pos.z = nz;
-        a.pos.y = WATER_LEVEL + 0.02 + Math.sin(elapsed * 2.6 + a.phase) * 0.032;
+        a.pos.y = WATER_LEVEL + 0.06 + Math.sin(elapsed * 2.6 + a.phase) * 0.028;
         a.root.rotation.order = 'YXZ';
         a.root.rotation.y = a.heading;
         if (a.dipTimer > 0) {
           a.dipTimer -= dt;
-          a.root.rotation.x = Math.sin(a.dipTimer * Math.PI) * 0.45;
+          a.root.rotation.x = Math.sin(a.dipTimer * Math.PI) * 0.48;
+          a.root.rotation.z = 0;
+        } else if (a.state === 'preen') {
+          a.root.rotation.x = Math.sin(elapsed * 8.5 + a.phase) * 0.08;
+          a.root.rotation.z = Math.sin(elapsed * 4.2 + a.phase) * 0.16;
+        } else if (a.state === 'sleep_float') {
+          a.root.rotation.x = 0.05;
+          a.root.rotation.z = Math.sin(elapsed * 1.1 + a.phase) * 0.08;
         } else {
           a.root.rotation.x = Math.sin(elapsed * 1.9 + a.phase) * 0.04;
+          a.root.rotation.z = 0;
         }
 
         // Expanding soft wake ripple behind paddling duck
@@ -511,12 +1008,28 @@ export function createAnimalSystem({
         continue;
       }
 
-      // ---- LAND ANIMAL AI: FOXES & WILD HIGHLAND HORSES ----
-      a.thirst = Math.min(1.0, a.thirst + dt * 0.018 * (1 + (weather.dryness ?? 0) * 0.6) * (1 - rain * 0.8));
+      // ---- LAND ANIMAL AI: DISTINCT NATURAL RESPONSE PER SEASON / WEATHER ----
+      const isTyphoon = storm > 0.6;
+      const isRainy   = rain > 0.25 && !isTyphoon;
+      const isSnowy   = snow > 0.35 && !isTyphoon && !isRainy;
+      const isHotSun  = (weather.dryness ?? 0) > 0.65 && !isTyphoon && !isRainy && !isSnowy;
+      const shelterInfo = getShelterStatus(a.pos.x, a.pos.z, a.info, fires);
+      a.sheltered = shelterInfo.sheltered;
+      a.shelterKind = shelterInfo.kind;
+      const nearWarmFire = campfirePos && Math.hypot(a.pos.x - campfirePos.x, a.pos.z - campfirePos.z) < 5.2;
+
+      a.thirst = Math.min(1.0, a.thirst + dt * (isHotSun ? 0.036 : 0.018) * (1 - rain * 0.8));
+      const isResting = a.state === 'sleep' || a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest' || a.state === 'huddle_storm';
+      a.energy = clamp(
+        a.energy + dt * (a.state === 'sleep' ? 0.14 : (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') ? 0.07 : a.speed > 3.0 ? -0.045 : -0.016),
+        0,
+        1
+      );
       a.bumpCooldown = Math.max(0, a.bumpCooldown - dt);
+      a.fxTimer = Math.max(0, a.fxTimer - dt);
       a.stateTimer -= dt;
 
-      // Priority 1: Immediate threat check — flee active burning objects!
+      // Priority 1: Immediate threat check — wake & flee active burning objects!
       let nearestFire = null;
       let nearestFireDist = 10.5;
       for (const f of fires) {
@@ -546,15 +1059,69 @@ export function createAnimalSystem({
         a.state = 'wander';
         a.goal = pickLandGoal(a.info, a.side);
         a.stateTimer = 4 + rng() * 5;
-      } else if (storm > 0.6 && a.species === 'horse' && a.state !== 'storm_run') {
-        // Horses gallop joyfully across the open plain during big gusts & Typhoon!
-        a.state = 'storm_run';
-        a.goal = pickLandGoal(a.info, a.side);
-        a.stateTimer = 4.5 + rng() * 3.0;
+      } else if (isTyphoon) {
+        // TYPHOON: extreme wind & driving rain — NO sleeping anywhere!
+        // Strongly prefer solid sheds (Gazebo / Windmill eave) over swaying trees, and crouch bracing the gusts!
+        const hasSolid = a.shelterKind === 'gazebo' || a.shelterKind === 'shed';
+        const wantsSolid = a.info.offset.lengthSq() < 0.1 || a.info.offset.distanceTo(gazeboShelter.islandOffset) < 1.0;
+        if (a.sheltered && (hasSolid || !wantsSolid)) {
+          if (a.state !== 'huddle_storm') {
+            a.state = 'huddle_storm';
+            a.stateTimer = 6.0;
+          }
+        } else if (a.state !== 'seek_shelter') {
+          const spot = findNearestShelterSpot(a, fires, { preferSolidShed: true });
+          if (spot) {
+            a.state = 'seek_shelter';
+            a.goal = { x: spot.x, z: spot.z };
+            a.stateTimer = 10.0;
+          } else {
+            a.state = 'huddle_storm';
+            a.stateTimer = 5.0;
+          }
+        }
+      } else if (isRainy && !a.sheltered) {
+        // MONSOON RAIN: never sleep/lounge soaked in the open — trot briskly to dry cover!
+        if (a.state !== 'seek_shelter') {
+          const spot = findNearestShelterSpot(a, fires);
+          if (spot) {
+            a.state = 'seek_shelter';
+            a.goal = { x: spot.x, z: spot.z };
+            a.stateTimer = 10.0;
+          } else if (a.state === 'sleep') {
+            a.state = 'wander';
+            a.stateTimer = 2.0;
+          }
+        }
+      } else if (isRainy && a.sheltered && a.state !== 'shelter_rest' && a.state !== 'sleep') {
+        a.state = (a.energy < 0.45 || nightFactor > 0.45 || rng() < 0.42) ? 'sleep' : 'shelter_rest';
+        a.stateTimer = 8.0 + rng() * 6.0;
+      } else if (isSnowy && a.state === 'sleep' && !a.sheltered && !nearWarmFire) {
+        // WINTER SNOW: animals happily play & dig in gentle snow, BUT never sleep exposed on bare open ground!
+        // Head toward the warm campfire (main island) or thick cover (tree/gazebo) to nap warmly!
+        if (campfirePos && a.info.offset.lengthSq() < 0.1) {
+          a.state = 'visit_campfire';
+          const cAng = rng() * Math.PI * 2;
+          a.goal = { x: campfirePos.x + Math.cos(cAng) * 3.6, z: campfirePos.z + Math.sin(cAng) * 3.6 };
+          a.stateTimer = 8.0;
+        } else {
+          const spot = findNearestShelterSpot(a, fires);
+          if (spot) { a.state = 'seek_shelter'; a.goal = { x: spot.x, z: spot.z }; a.stateTimer = 10.0; }
+          else { a.state = 'wander'; a.stateTimer = 4.0; }
+        }
+      } else if (!isRainy && !isTyphoon && (a.state === 'shelter_rest' || a.state === 'huddle_storm') && a.stateTimer <= 0) {
+        a.state = 'wander';
+        a.goal = pickLandGoal(a.info, a.side, true, a.colRadius ?? 0.65);
+        a.stateTimer = 5.0 + rng() * 5.0;
       } else if (a.stateTimer <= 0) {
-        // Weighted utility selection: drink if thirsty, nudge a nearby prop if curious, else survey/wander!
+        if (isRainy && a.sheltered) {
+          a.state = (a.energy < 0.5 || nightFactor > 0.45 || rng() < 0.55) ? 'sleep' : 'shelter_rest';
+          a.stateTimer = 7.0 + rng() * 6.0;
+        } else {
+        // Natural behavioral chaining so following any animal in 3rd-person POV feels alive!
+        const prevState = a.state;
         let pickedProp = null;
-        if (a.species === 'fox' && a.curiosity > 0.35 && bodies.length > 0 && rng() < 0.38) {
+        if (a.species === 'fox' && a.curiosity > 0.35 && bodies.length > 0 && rng() < 0.32) {
           let bestD = 12.0;
           for (const b of bodies) {
             if (b.kind !== 'orb' && b.kind !== 'crate') continue;
@@ -566,22 +1133,89 @@ export function createAnimalSystem({
             }
           }
         }
+        // Look for a friendly companion on the same island to greet & circle briefly
+        let friendGoal = null;
+        if (rng() < 0.22 && !isResting) {
+          for (const o of animals) {
+            if (o === a || o.species === 'duck' || o.info.offset.distanceTo(a.info.offset) > 1.0) continue;
+            const fd = Math.hypot(o.pos.x - a.pos.x, o.pos.z - a.pos.z);
+            if (fd > 3.0 && fd < 18.0) {
+              friendGoal = { x: o.pos.x + (rng() - 0.5) * 1.8, z: o.pos.z + (rng() - 0.5) * 1.8 };
+              break;
+            }
+          }
+        }
 
-        if (a.thirst > 0.68 && a.info.offset.lengthSq() < 0.1) {
+        // Chain: sniff -> dig -> sit -> wander!
+        const r = rng();
+        if (prevState === 'sniff' && a.species === 'fox' && r < 0.62) {
+          a.state = 'dig';
+          a.stateTimer = 3.2 + rng() * 2.2;
+        } else if (prevState === 'sniff' && a.species === 'horse' && r < 0.55) {
+          a.state = 'survey_graze';
+          a.stateTimer = 4.2 + rng() * 3.0;
+        } else if (prevState === 'dig' && r < 0.55) {
+          a.state = 'sit';
+          a.stateTimer = 4.5 + rng() * 4.0;
+        } else if ((a.energy < 0.28 || (nightFactor > 0.55 && r < 0.42)) && prevState !== 'sleep') {
+          if (isSnowy && !a.sheltered && !nearWarmFire) {
+            if (campfirePos && a.info.offset.lengthSq() < 0.1) {
+              a.state = 'visit_campfire';
+              const cAng = rng() * Math.PI * 2;
+              a.goal = { x: campfirePos.x + Math.cos(cAng) * 3.6, z: campfirePos.z + Math.sin(cAng) * 3.6 };
+              a.stateTimer = 8.0;
+            } else {
+              const spot = findNearestShelterSpot(a, fires);
+              if (spot) { a.state = 'seek_shelter'; a.goal = { x: spot.x, z: spot.z }; a.stateTimer = 10.0; }
+              else { a.state = 'wander'; a.goal = pickLandGoal(a.info, a.side); a.stateTimer = 5.0; }
+            }
+          } else if (isHotSun && !a.sheltered) {
+            const shade = findNearestShelterSpot(a, fires, { shadeOnly: true });
+            if (shade) { a.state = 'seek_shelter'; a.goal = { x: shade.x, z: shade.z }; a.stateTimer = 10.0; }
+            else { a.state = 'sleep'; a.stateTimer = 7.0 + rng() * 5.0; }
+          } else {
+            a.state = 'sleep';
+            a.stateTimer = 8.0 + rng() * 7.0;
+          }
+        } else if (isSnowy && a.species === 'fox' && r < 0.62 && prevState !== 'dig') {
+          // Winter joy: foxes love pawing & digging through fresh snow!
+          a.state = 'dig';
+          a.stateTimer = 3.2 + rng() * 2.2;
+        } else if (a.thirst > 0.68 && a.info.offset.lengthSq() < 0.1) {
           a.state = 'seek_water';
           a.goal = pickWaterBankGoal(a.pos.x);
           a.stateTimer = 8.0;
+        } else if (campfirePos && (nightFactor > 0.45 || snowAccum > 0.4) && a.info.offset.lengthSq() < 0.1 && r < 0.35 && prevState !== 'visit_campfire') {
+          a.state = 'visit_campfire';
+          const cAng = rng() * Math.PI * 2;
+          a.goal = { x: campfirePos.x + Math.cos(cAng) * 3.8, z: campfirePos.z + Math.sin(cAng) * 3.8 };
+          a.stateTimer = 7.5;
         } else if (pickedProp) {
           a.state = 'play_prop';
           a.goal = pickedProp;
           a.stateTimer = 5.0;
-        } else if (a.state !== 'survey_graze' && rng() < (rain > 0.4 ? 0.5 : 0.32)) {
+        } else if (friendGoal) {
+          a.state = 'greet_animal';
+          a.goal = friendGoal;
+          a.stateTimer = 5.5;
+        } else if (r < 0.28 && prevState !== 'sniff') {
+          a.state = 'sniff';
+          a.goal = { x: a.pos.x + (rng() - 0.5) * 4.5, z: a.pos.z + (rng() - 0.5) * 4.5 };
+          a.stateTimer = 3.8 + rng() * 2.8;
+        } else if (r < 0.44 && prevState !== 'sit' && prevState !== 'sleep') {
+          a.state = 'sit';
+          a.stateTimer = 4.8 + rng() * 4.5;
+        } else if (r < 0.58 && a.species === 'fox' && prevState !== 'dig') {
+          a.state = 'dig';
+          a.stateTimer = 3.0 + rng() * 2.2;
+        } else if (r < 0.72 && prevState !== 'survey_graze') {
           a.state = 'survey_graze';
-          a.stateTimer = 3.2 + rng() * 4.0;
+          a.stateTimer = 3.5 + rng() * 3.5;
         } else {
           a.state = 'wander';
           a.goal = pickLandGoal(a.info, a.side);
           a.stateTimer = 6.0 + rng() * 6.0;
+        }
         }
       }
 
@@ -590,16 +1224,34 @@ export function createAnimalSystem({
       const distGoal = _toGoal.length();
 
       let targetSpd = 0;
-      if (a.state === 'survey_graze' || a.state === 'drink') {
+      const stationary = a.state === 'survey_graze' || a.state === 'drink' || a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest' || a.state === 'huddle_storm' || a.state === 'sleep' || a.state === 'dig';
+      if (stationary) {
         targetSpd = 0;
         if (a.state === 'drink') {
           a.thirst = Math.max(0, a.thirst - dt * 0.25);
           if (a.thirst <= 0.05) a.stateTimer = 0;
         }
-      } else if (distGoal < 0.9) {
+      } else if (distGoal < 0.95) {
         if (a.state === 'seek_water') {
           a.state = 'drink';
           a.stateTimer = 3.8;
+        } else if (a.state === 'seek_shelter') {
+          if (isTyphoon) {
+            a.state = 'huddle_storm';
+            a.stateTimer = 7.0;
+          } else if (isHotSun) {
+            a.state = (a.energy < 0.5 || rng() < 0.4) ? 'sleep' : 'shade_rest';
+            a.stateTimer = 8.0 + rng() * 6.0;
+          } else {
+            a.state = (a.energy < 0.5 || nightFactor > 0.45 || rng() < 0.45) ? 'sleep' : 'shelter_rest';
+            a.stateTimer = 8.0 + rng() * 6.0;
+          }
+        } else if (a.state === 'visit_campfire') {
+          a.state = (!isTyphoon && rng() < 0.65) ? 'sleep' : 'sit';
+          a.stateTimer = 7.5 + rng() * 5.0;
+        } else if (a.state === 'greet_animal') {
+          a.state = 'sniff';
+          a.stateTimer = 2.8;
         } else {
           a.stateTimer = 0;
         }
@@ -607,21 +1259,70 @@ export function createAnimalSystem({
       } else {
         targetSpd = a.state === 'flee_fire'
           ? (a.species === 'horse' ? 5.6 : 4.4)
+          : a.state === 'seek_shelter'
+            ? (isTyphoon ? (a.species === 'horse' ? 5.2 : 4.2) : (a.species === 'horse' ? 3.8 : 3.2))
           : a.state === 'storm_run'
             ? 5.0
             : a.state === 'play_prop'
               ? 3.1
-              : (a.species === 'horse' ? 2.4 : 1.75);
+              : a.state === 'sniff'
+                ? 0.62
+                : (a.species === 'horse' ? 2.4 : 1.75);
       }
 
       a.speed = THREE.MathUtils.lerp(a.speed, targetSpd, Math.min(1, dt * 4.5));
 
       if (a.speed > 0.15 && distGoal > 0.2) {
-        const wantYaw = Math.atan2(_toGoal.x, _toGoal.z);
+        const sniffWeave = a.state === 'sniff' ? Math.sin(elapsed * 3.8 + a.phase) * 0.42 : 0;
+        // Static obstacle avoidance sensor steering (steers naturally around trees, boulders, pillars & towers!)
+        let avoidX = 0, avoidZ = 0;
+        const sensorR = (a.colRadius ?? 0.65) + 0.95;
+        for (let oi = 0; oi < solidObstacles.length; oi++) {
+          const ob = solidObstacles[oi];
+          const dx = a.pos.x - ob.pos.x;
+          const dz = a.pos.z - ob.pos.z;
+          const reach = (ob.radius ?? 0.5) + sensorR;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < reach * reach && dSq > 0.0001) {
+            const d = Math.sqrt(dSq);
+            const w = (reach - d) / reach;
+            avoidX += (dx / d) * w * 3.2;
+            avoidZ += (dz / d) * w * 3.2;
+          }
+        }
+        // Animal-to-animal soft separation steering
+        for (let j = 0; j < animals.length; j++) {
+          if (j === i || animals[j].species === 'duck') continue;
+          const o = animals[j];
+          const dx = a.pos.x - o.pos.x;
+          const dz = a.pos.z - o.pos.z;
+          const sepR = (a.colRadius ?? 0.6) + (o.colRadius ?? 0.6) + 0.5;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < sepR * sepR && dSq > 0.0001) {
+            const d = Math.sqrt(dSq);
+            const w = (sepR - d) / sepR;
+            avoidX += (dx / d) * w * 2.2;
+            avoidZ += (dz / d) * w * 2.2;
+          }
+        }
+        // Shoreline avoidance sensor (steers away before paws ever touch pond water!)
+        if (a.info.offset.lengthSq() < 0.1 && a.pos.z > STREAM_START_Z) {
+          const cx = streamCenterX(a.pos.z);
+          const hw = streamHalfWidth(a.pos.z) * 1.18 + 0.35;
+          const dxW = a.pos.x - cx;
+          if (Math.abs(dxW) < hw + 1.4 && a.state !== 'seek_water') {
+            const wSide = Math.abs(dxW) > 0.05 ? Math.sign(dxW) : (a.side || 1);
+            avoidX += wSide * Math.max(0, (hw + 1.4 - Math.abs(dxW))) * 2.6;
+          }
+        }
+
+        const dirX = _toGoal.x / Math.max(0.01, distGoal) + avoidX;
+        const dirZ = _toGoal.z / Math.max(0.01, distGoal) + avoidZ;
+        const wantYaw = Math.atan2(dirX, dirZ) + sniffWeave;
         let diff = wantYaw - a.heading;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        a.heading += diff * Math.min(1, dt * (a.state === 'flee_fire' ? 5.5 : 2.8));
+        a.heading += diff * Math.min(1, dt * (a.state === 'flee_fire' ? 6.2 : 3.8));
 
         const nx = a.pos.x + Math.sin(a.heading) * a.speed * dt;
         const nz = a.pos.z + Math.cos(a.heading) * a.speed * dt;
@@ -638,51 +1339,267 @@ export function createAnimalSystem({
           const clampScale = maxR / rad;
           a.pos.x = a.info.offset.x + relX * clampScale;
           a.pos.z = a.info.offset.z + relZ * clampScale;
-          a.goal = pickLandGoal(a.info, a.side);
+          a.goal = pickLandGoal(a.info, a.side, true, a.colRadius ?? 0.65);
         }
       }
 
-      // Smooth terrain grounding & natural slope pitch alignment!
+      // Hard physical push-out guarantees: NEVER clip into boulders/trees/pillars & NEVER walk underwater!
+      pushOutOfObstacles(a.pos, a.colRadius ?? 0.65);
+      if (a.info.offset.lengthSq() < 0.1) {
+        const hitWater = pushOutOfWater(a.pos, a.side || 1);
+        if (hitWater && a.state === 'seek_water') {
+          a.state = 'drink';
+          a.stateTimer = 3.8;
+          a.speed = 0;
+        } else if (hitWater && a.state !== 'drink') {
+          a.side = a.pos.x >= streamCenterX(a.pos.z) ? 1 : -1;
+          a.goal = pickLandGoal(a.info, a.side, true, a.colRadius ?? 0.65);
+        }
+      }
+      // Keep land animals off the windmill plinth center too
+      if (a.info.offset.lengthSq() < 0.1) {
+        const pdx = a.pos.x - PAVILION_POS.x;
+        const pdz = a.pos.z - PAVILION_POS.z;
+        const pMin = 3.55 + (a.colRadius ?? 0.6);
+        const pdSq = pdx * pdx + pdz * pdz;
+        if (pdSq < pMin * pMin) {
+          const pd = Math.max(0.001, Math.sqrt(pdSq));
+          a.pos.x = PAVILION_POS.x + (pdx / pd) * pMin;
+          a.pos.z = PAVILION_POS.z + (pdz / pd) * pMin;
+        }
+      }
+
+      // Smooth terrain grounding, natural slope pitch alignment & expressive behavioral poses!
       const lx = a.pos.x - a.info.offset.x;
       const lz = a.pos.z - a.info.offset.z;
       const gy = a.info.offset.y + a.info.topH(lx, lz);
-      const fwdX = Math.sin(a.heading) * 0.55;
-      const fwdZ = Math.cos(a.heading) * 0.55;
-      const gAhead = a.info.offset.y + a.info.topH(lx + fwdX, lz + fwdZ);
+      const fwdX = Math.sin(a.heading);
+      const fwdZ = Math.cos(a.heading);
+      const gAhead = a.info.offset.y + a.info.topH(lx + fwdX * 0.55, lz + fwdZ * 0.55);
       const slopePitch = Math.atan2(gy - gAhead, 0.55) * 0.65;
 
-      a.pos.y = THREE.MathUtils.lerp(a.pos.y, gy, Math.min(1, dt * 10));
+      // Target body sink, pitch & curl roll per state (foxes sit upright, curl cozy sideways asleep, nose-dip to sniff/dig!)
+      let tgtSink = 0, tgtPitch = 0, tgtRoll = 0;
+      if (a.state === 'sleep') {
+        tgtSink = a.species === 'fox' ? -0.14 : -0.52;
+        tgtPitch = a.species === 'fox' ? 0.04 : 0.08;
+        tgtRoll = a.species === 'fox' ? 0.20 : 0.72;
+      } else if (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') {
+        tgtSink = a.species === 'fox' ? -0.08 : -0.04;
+        tgtPitch = a.species === 'fox' ? -0.06 : 0.06;
+      } else if (a.state === 'huddle_storm') {
+        // Crouched low, head tucked forward bracing against fierce Typhoon wind gusts!
+        tgtSink = a.species === 'fox' ? -0.14 : -0.22;
+        tgtPitch = 0.22 + Math.sin(elapsed * 5.5 + a.phase) * 0.03;
+        tgtRoll = Math.sin(elapsed * 4.2 + a.phase) * 0.05;
+      } else if (a.state === 'dig') {
+        tgtSink = a.species === 'fox' ? -0.04 + Math.sin(elapsed * 20.0 + a.phase) * 0.025 : -0.03;
+        tgtPitch = a.species === 'fox' ? 0.24 + Math.sin(elapsed * 20.0 + a.phase) * 0.05 : 0.14;
+        tgtRoll = Math.sin(elapsed * 20.0 + a.phase) * 0.07;
+      } else if (a.state === 'sniff') {
+        tgtPitch = (a.species === 'fox' ? 0.24 : 0.20) + Math.sin(elapsed * 11.0 + a.phase) * 0.04;
+        tgtRoll = Math.sin(elapsed * 5.2 + a.phase) * 0.04;
+      } else if (a.state === 'drink') {
+        tgtPitch = 0.28 + Math.sin(elapsed * 4.5 + a.phase) * 0.03;
+      } else if (a.state === 'survey_graze' && a.species === 'horse') {
+        tgtPitch = 0.16 + Math.sin(elapsed * 3.0 + a.phase) * 0.03;
+      }
+
+      a.poseSink = THREE.MathUtils.lerp(a.poseSink, tgtSink, Math.min(1, dt * 4.5));
+      a.posePitch = THREE.MathUtils.lerp(a.posePitch, tgtPitch, Math.min(1, dt * 6.0));
+      a.poseRoll = THREE.MathUtils.lerp(a.poseRoll, tgtRoll, Math.min(1, dt * 4.5));
+
+      // Smoothly clamp root ground height strictly above water level (ZERO submerged hooves/paws!)
+      const minDryY = a.info.offset.lengthSq() < 0.1 ? WATER_LEVEL + 0.12 : -99;
+      a.pos.y = THREE.MathUtils.lerp(a.pos.y, Math.max(gy, minDryY), Math.min(1, dt * 10));
+      // Offset model child slightly down so root.position stays strictly on the terrain surface!
+      a.model.position.y = (a.baseModelY ?? 0) + a.poseSink;
+      const breathFreq = a.state === 'sleep' ? 1.15 : (a.state === 'sit' || a.state === 'shelter_rest') ? 1.65 : isHotSun ? 3.4 : a.state === 'huddle_storm' ? 3.8 : 2.8;
+      const breathAmp = a.state === 'sleep' ? 0.045 : a.state === 'sit' ? 0.025 : isHotSun ? 0.022 : 0.012;
+      const bs = a.baseScale ?? 1;
+      a.model.scale.set(bs * (1 + Math.sin(elapsed * breathFreq + a.phase) * breathAmp * 0.45), bs * (1 + Math.sin(elapsed * breathFreq + a.phase) * breathAmp), bs);
+
       a.root.rotation.order = 'YXZ';
       a.root.rotation.y = a.heading;
-      const drinkDip = a.state === 'drink' ? 0.28 : 0.0;
-      a.root.rotation.x = THREE.MathUtils.lerp(a.root.rotation.x, slopePitch + drinkDip, Math.min(1, dt * 6));
+      a.root.rotation.x = slopePitch + a.posePitch;
+      a.root.rotation.z = a.poseRoll;
 
-      // Animation clips synced accurately to locomotion speed!
+      // ---- REAL SKELETAL BONE ARTICULATION FOR FOXES (digging legs clawing, sitting haunches, sleeping curl, sniffing head!) ----
+      if (a.species === 'fox' && a.bones && a.boneWeights) {
+        const bw = a.boneWeights;
+        const blendSpd = Math.min(1, dt * 7.5);
+        bw.dig   = THREE.MathUtils.lerp(bw.dig,   a.state === 'dig'   ? 1 : 0, blendSpd);
+        bw.sit   = THREE.MathUtils.lerp(bw.sit,   (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') ? 1 : 0, blendSpd);
+        bw.sleep = THREE.MathUtils.lerp(bw.sleep, a.state === 'sleep' ? 1 : 0, blendSpd);
+        bw.sniff = THREE.MathUtils.lerp(bw.sniff, a.state === 'sniff' ? 1 : 0, blendSpd);
+        const bn = a.bones;
+
+        if (bw.dig > 0.01) {
+          const w = bw.dig;
+          const cycL = elapsed * 12.5 + a.phase;
+          const cycR = cycL + Math.PI;
+          const swingL = Math.sin(cycL);
+          const swingR = Math.sin(cycR);
+          const bendL = Math.max(0, Math.cos(cycL));
+          const bendR = Math.max(0, Math.cos(cycR));
+          // Alternating front shoulders reaching forward & clawing earth backward!
+          addBoneRot(bn.b_LeftUpperArm_09,  _axisZ, w * (0.28 + swingL * 0.68));
+          addBoneRot(bn.b_LeftForeArm_010,  _axisZ, w * (-0.32 - bendL * 0.72));
+          addBoneRot(bn.b_LeftHand_011,     _axisZ, w * (-0.25 - bendL * 0.45));
+          addBoneRot(bn.b_RightUpperArm_06, _axisZ, w * (0.28 + swingR * 0.68));
+          addBoneRot(bn.b_RightForeArm_07,  _axisZ, w * (-0.32 - bendR * 0.72));
+          addBoneRot(bn.b_RightHand_08,     _axisZ, w * (-0.25 - bendR * 0.45));
+          // Head & neck pitched intently down watching its digging paws + happy wagging tail!
+          addBoneRot(bn.b_Neck_04,          _axisZ, w * 0.34);
+          addBoneRot(bn.b_Head_05,          _axisZ, w * (0.16 + Math.sin(cycL * 2) * 0.06));
+          addBoneRot(bn.b_Tail01_012,       _axisY, w * Math.sin(elapsed * 9.0 + a.phase) * 0.35);
+          addBoneRot(bn.b_Tail02_013,       _axisY, w * Math.sin(elapsed * 9.0 + a.phase - 0.5) * 0.28);
+        }
+        if (bw.sit > 0.01) {
+          const w = bw.sit;
+          // Real folded rear haunches + proud upright chest + gracefully curled tail!
+          addBoneRot(bn.b_LeftLeg01_015,    _axisZ, w * 0.88);
+          addBoneRot(bn.b_LeftLeg02_016,    _axisZ, w * -1.08);
+          addBoneRot(bn.b_LeftFoot01_017,   _axisZ, w * 0.36);
+          addBoneRot(bn.b_RightLeg01_019,   _axisZ, w * 0.88);
+          addBoneRot(bn.b_RightLeg02_020,   _axisZ, w * -1.08);
+          addBoneRot(bn.b_RightFoot01_021,  _axisZ, w * 0.36);
+          addBoneRot(bn.b_Spine01_02,       _axisZ, w * 0.24);
+          addBoneRot(bn.b_Neck_04,          _axisZ, w * -0.18);
+          addBoneRot(bn.b_Tail01_012,       _axisY, w * 0.48);
+          addBoneRot(bn.b_Tail02_013,       _axisY, w * 0.42);
+        }
+        if (bw.sleep > 0.01) {
+          const w = bw.sleep;
+          // Classic cozy curled fox donut: all 4 limbs tucked + spine/neck/tail wrapped into a ball!
+          addBoneRot(bn.b_LeftUpperArm_09,  _axisZ, w * 0.68);
+          addBoneRot(bn.b_LeftForeArm_010,  _axisZ, w * -1.05);
+          addBoneRot(bn.b_RightUpperArm_06, _axisZ, w * 0.68);
+          addBoneRot(bn.b_RightForeArm_07,  _axisZ, w * -1.05);
+          addBoneRot(bn.b_LeftLeg01_015,    _axisZ, w * 0.92);
+          addBoneRot(bn.b_LeftLeg02_016,    _axisZ, w * -1.18);
+          addBoneRot(bn.b_RightLeg01_019,   _axisZ, w * 0.92);
+          addBoneRot(bn.b_RightLeg02_020,   _axisZ, w * -1.18);
+          addBoneRot(bn.b_Spine01_02,       _axisY, w * 0.32);
+          addBoneRot(bn.b_Spine02_03,       _axisY, w * 0.34);
+          addBoneRot(bn.b_Neck_04,          _axisY, w * 0.38);
+          addBoneRot(bn.b_Head_05,          _axisY, w * 0.26);
+          addBoneRot(bn.b_Head_05,          _axisZ, w * 0.16);
+          addBoneRot(bn.b_Tail01_012,       _axisY, w * 0.56);
+          addBoneRot(bn.b_Tail02_013,       _axisY, w * 0.52);
+          addBoneRot(bn.b_Tail03_014,       _axisY, w * 0.44);
+        }
+        if (bw.sniff > 0.01) {
+          const w = bw.sniff;
+          // Lowered sweeping scent-tracking head & neck!
+          addBoneRot(bn.b_Neck_04,          _axisZ, w * 0.36);
+          addBoneRot(bn.b_Head_05,          _axisY, w * Math.sin(elapsed * 4.8 + a.phase) * 0.30);
+          addBoneRot(bn.b_Head_05,          _axisZ, w * (-0.08 + Math.sin(elapsed * 12.0 + a.phase) * 0.05));
+        }
+      }
+
+      // Expressive particle bursts synced to real digging paw-strokes (warm loam/snow clods, sniffing pollen, sleep breath!)
+      if (a.state === 'dig' && a.fxTimer <= 0) {
+        a.fxTimer = 0.11;
+        const isSnow = snowAccum > 0.35;
+        const isWet = rain > 0.35;
+        const cr = isSnow ? 0.92 : isWet ? 0.48 : 0.74;
+        const cg = isSnow ? 0.94 : isWet ? 0.38 : 0.58;
+        const cb = isSnow ? 0.98 : isWet ? 0.26 : 0.38;
+        const rightX = Math.cos(a.heading), rightZ = -Math.sin(a.heading);
+        const pawSide = Math.sin(elapsed * 12.5 + a.phase) >= 0 ? -0.16 : 0.16;
+        const holeX = a.pos.x + fwdX * (a.species === 'fox' ? 0.48 : 0.92);
+        const holeZ = a.pos.z + fwdZ * (a.species === 'fox' ? 0.48 : 0.92);
+        const snoutX = holeX + rightX * pawSide;
+        const snoutZ = holeZ + rightZ * pawSide;
+        // Carve & widen a persistent overturned soil hollow right beneath the digging paws!
+        digOrDeepenHole(holeX, holeZ, a.info, 0.14, a.heading);
+        for (let k = 0; k < 2; k++) {
+          emitParticle(
+            snoutX + (rng() - 0.5) * 0.28,
+            gy + 0.08,
+            snoutZ + (rng() - 0.5) * 0.28,
+            -fwdX * (1.2 + rng() * 1.4) + (rng() - 0.5) * 1.0,
+            1.6 + rng() * 1.5,
+            -fwdZ * (1.2 + rng() * 1.4) + (rng() - 0.5) * 1.0,
+            cr, cg, cb, 0.55 + rng() * 0.25, 8.8
+          );
+        }
+      } else if (a.state === 'sniff' && a.fxTimer <= 0) {
+        a.fxTimer = 0.26;
+        const nxP = a.pos.x + fwdX * (a.species === 'fox' ? 0.65 : 1.25);
+        const nzP = a.pos.z + fwdZ * (a.species === 'fox' ? 0.65 : 1.25);
+        emitParticle(
+          nxP + (rng() - 0.5) * 0.22,
+          gy + 0.14,
+          nzP + (rng() - 0.5) * 0.22,
+          (rng() - 0.5) * 0.28, 0.35 + rng() * 0.25, (rng() - 0.5) * 0.28,
+          0.95, 0.88, 0.62, 0.7, 0.15
+        );
+      } else if (a.state === 'sleep' && a.fxTimer <= 0 && (snowAccum > 0.25 || nightFactor > 0.35 || a.spirit)) {
+        a.fxTimer = 0.55;
+        const nxP = a.pos.x + fwdX * (a.species === 'fox' ? 0.42 : 0.82);
+        const nzP = a.pos.z + fwdZ * (a.species === 'fox' ? 0.42 : 0.82);
+        emitParticle(
+          nxP, gy + (a.species === 'fox' ? 0.24 : 0.52), nzP,
+          (rng() - 0.5) * 0.12, 0.42 + rng() * 0.18, (rng() - 0.5) * 0.12,
+          a.spirit ? 1.0 : 0.86, a.spirit ? 0.86 : 0.92, a.spirit ? 0.52 : 0.98, 1.4, -0.05
+        );
+      } else if (isSnowy && a.fxTimer <= 0 && a.state !== 'sleep') {
+        // Subtle warm frosty breath puffs in Winter snow!
+        a.fxTimer = 0.72;
+        const nxP = a.pos.x + fwdX * (a.species === 'fox' ? 0.58 : 1.15);
+        const nzP = a.pos.z + fwdZ * (a.species === 'fox' ? 0.58 : 1.15);
+        emitParticle(
+          nxP, gy + (a.species === 'fox' ? 0.38 : 0.95), nzP,
+          (rng() - 0.5) * 0.14, 0.38 + rng() * 0.14, (rng() - 0.5) * 0.14,
+          0.90, 0.94, 1.0, 1.1, -0.08
+        );
+      }
+
+      // Animation clips synced accurately to locomotion & rest states!
       if (a.species === 'fox') {
         if (a.speed > 3.0) playFoxClip(a, 'Run');
         else if (a.speed > 0.25) playFoxClip(a, 'Walk');
         else playFoxClip(a, 'Survey');
+        if (a.clips?.Survey) {
+          a.clips.Survey.timeScale = a.state === 'sleep' ? 0.08 : a.state === 'sit' ? 0.42 : a.state === 'dig' ? 1.65 : 1.0;
+        }
         if (a.halo) {
-          a.halo.rotation.z += dt * 1.1;
-          a.halo.position.y = 0.72 + Math.sin(elapsed * 2.2 + a.phase) * 0.06;
+          a.halo.rotation.z += dt * (a.state === 'sleep' ? 0.45 : 1.1);
+          a.halo.rotation.x = Math.PI * 0.45 - a.posePitch * 0.5;
+          a.halo.rotation.y = -a.poseRoll * 0.85;
+          a.halo.position.y = (a.state === 'sleep' ? 0.68 : a.state === 'sit' ? 0.72 : 0.78) + Math.sin(elapsed * 2.2 + a.phase) * 0.05;
         }
       } else if (a.species === 'horse' && a.action) {
-        a.action.timeScale = a.speed > 0.2 ? clamp(a.speed / 3.8, 0.35, 1.35) : 0.04;
+        if (a.state === 'sleep' || a.state === 'sit' || a.speed < 0.2) {
+          // Ease horse legs into a tucked calm rest pose (0.52s) instead of mid-leap (0.0s)!
+          a.action.timeScale = 0.015;
+          if (a.state === 'sleep') {
+            a.action.time = THREE.MathUtils.lerp(a.action.time, 0.52, Math.min(1, dt * 4.5));
+          }
+        } else {
+          a.action.timeScale = clamp(a.speed / 3.8, 0.35, 1.35);
+        }
       }
 
-      // Physical collision & playful nudge impulses against dynamic Rapier3D crates/orbs/barrels!
-      if (a.bumpCooldown <= 0 && bodies.length > 0) {
-        const hitR = a.species === 'horse' ? 1.45 : 0.92;
+      // Physical collision & gentle realistic nudge impulses against dynamic Rapier3D props
+      // (resting/sleeping animals never punt objects; boulders barely budge!)
+      if (a.bumpCooldown <= 0 && a.speed > 0.12 && bodies.length > 0) {
+        const hitR = a.species === 'horse' ? 1.38 : 0.88;
         for (const b of bodies) {
           const t = b.rb.translation();
           const dx = t.x - a.pos.x;
           const dz = t.z - a.pos.z;
           const d = Math.hypot(dx, dz);
-          if (d < hitR && Math.abs(t.y - a.pos.y) < 1.35 && d > 0.05) {
-            const pwr = a.species === 'horse' ? 3.2 : (a.state === 'play_prop' ? 2.4 : 1.5);
-            b.rb.applyImpulse({ x: (dx / d) * pwr, y: 1.1 + rng() * 0.8, z: (dz / d) * pwr }, true);
-            b.rb.applyTorqueImpulse({ x: 0.15, y: 0.2, z: -0.15 }, true);
-            a.bumpCooldown = 0.75;
+          if (d < hitR && Math.abs(t.y - a.pos.y) < 1.25 && d > 0.05) {
+            const basePwr = a.species === 'horse' ? 0.85 : (a.state === 'play_prop' ? 0.58 : 0.34);
+            const massScale = b.kind === 'boulder' ? 0.18 : b.kind === 'barrel' ? 0.65 : b.kind === 'crate' ? 0.72 : 1.0;
+            const pwr = basePwr * massScale;
+            const lift = b.kind === 'orb' ? 0.12 : 0.04;
+            b.rb.applyImpulse({ x: (dx / d) * pwr, y: lift, z: (dz / d) * pwr }, true);
+            b.rb.applyTorqueImpulse({ x: 0.025 * massScale, y: 0.035 * massScale, z: -0.025 * massScale }, true);
+            a.bumpCooldown = 1.35;
             if (a.state === 'play_prop') a.stateTimer = 0;
             break;
           }
@@ -704,5 +1621,28 @@ export function createAnimalSystem({
     }
   }
 
-  return { group, animals, update };
+  function getAnimalByName(name) {
+    return animals.find((a) => a.name === name) || null;
+  }
+
+  function setAnimalState(name, nextState, duration = 6.0) {
+    const a = getAnimalByName(name);
+    if (!a) return false;
+    a.state = nextState;
+    a.stateTimer = duration;
+    if (nextState === 'sniff') {
+      a.goal = { x: a.pos.x + Math.sin(a.heading) * 4.0, z: a.pos.z + Math.cos(a.heading) * 4.0 };
+    }
+    return true;
+  }
+
+  function getDugHoles() {
+    return dugHoles.filter((h) => h.active).map((h) => ({
+      x: Math.round(h.x * 10) / 10,
+      z: Math.round(h.z * 10) / 10,
+      depth: Math.round(h.depth * 100) / 100,
+    }));
+  }
+
+  return { group, animals, update, getAnimalByName, setAnimalState, getDugHoles };
 }

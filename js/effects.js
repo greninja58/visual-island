@@ -170,17 +170,24 @@ function buildVolumetricColumnMesh({ lipX, lipY, lipZ, width, thickness, drop, c
   return mesh;
 }
 
-// Build churning 3D foam cushions rolling across a spillway lip
+// Build churning 3D foam cushions rolling across a spillway lip (varied frothy scale, no giant snowballs)
 function buildCrestFoamRollers(lipX, lipY, lipZ, width, count, foamMat, rollersOut, rng) {
-  const baseGeo = new THREE.IcosahedronGeometry(0.28, 1);
+  const baseGeo = new THREE.IcosahedronGeometry(0.18, 1);
+  const bp = baseGeo.attributes.position;
+  for (let k = 0; k < bp.count; k++) {
+    const vx = bp.getX(k), vy = bp.getY(k), vz = bp.getZ(k);
+    const n = 0.78 + 0.32 * Math.sin(vx * 9.0 + vy * 7.0) * Math.cos(vz * 8.5);
+    bp.setXYZ(k, vx * n, vy * n, vz * n);
+  }
+  baseGeo.computeVertexNormals();
   for (let i = 0; i < count; i++) {
     const m = new THREE.Mesh(baseGeo, foamMat);
     const t = count === 1 ? 0.5 : i / (count - 1);
-    const fx = lipX + (t - 0.5) * width * 0.86;
-    const sc = 0.72 + rng() * 0.65;
-    m.scale.set(sc * 1.35, sc * 0.72, sc * 1.05);
-    m.position.set(fx, lipY - 0.04, lipZ + 0.14 + (rng() - 0.5) * 0.22);
-    m.userData = { baseX: fx, baseY: lipY - 0.04, baseZ: lipZ + 0.14, phase: rng() * Math.PI * 2, baseS: sc };
+    const fx = lipX + (t - 0.5) * width * 0.84;
+    const sc = 0.65 + rng() * 0.55;
+    m.scale.set(sc * 1.35, sc * 0.58, sc * 1.0);
+    m.position.set(fx, lipY - 0.02, lipZ + 0.10 + (rng() - 0.5) * 0.18);
+    m.userData = { baseX: fx, baseY: lipY - 0.02, baseZ: lipZ + 0.10, phase: rng() * Math.PI * 2, baseS: sc };
     m.renderOrder = 5;
     rollersOut.push(m);
   }
@@ -295,32 +302,49 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
       springGroup.add(wall);
     }
 
-    // Back springhead mossy rock grotto arch where the stream genuinely emerges
-    const grottoMound = new THREE.Mesh(new THREE.IcosahedronGeometry(1.05, 1), carvedStoneMat);
-    grottoMound.scale.set(1.18, 0.85, 0.85);
-    grottoMound.position.set(lipX2, spoutY + 0.35, northOffset.z + northLocalR - troughLen + 0.18);
+    // Back springhead sculpted craggy rock grotto arch (irregular displaced stone, zero smooth spheres!)
+    const gRockGeo = new THREE.IcosahedronGeometry(0.95, 2);
+    const grp = gRockGeo.attributes.position;
+    for (let k = 0; k < grp.count; k++) {
+      const vx = grp.getX(k), vy = grp.getY(k), vz = grp.getZ(k);
+      const n = 0.76 + 0.28 * Math.sin(vx * 3.9 + vz * 2.7) * Math.cos(vy * 3.4);
+      grp.setXYZ(k, vx * n, vy * n, vz * n);
+    }
+    gRockGeo.computeVertexNormals();
+    const grottoMound = new THREE.Mesh(gRockGeo, carvedStoneMat);
+    grottoMound.scale.set(1.32, 0.86, 0.9);
+    grottoMound.position.set(lipX2, spoutY + 0.34, northOffset.z + northLocalR - troughLen + 0.22);
     grottoMound.castShadow = true;
     grottoMound.receiveShadow = true;
     springGroup.add(grottoMound);
 
     const darkOpening = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.46, 0.52, 0.28, 12),
+      new THREE.CylinderGeometry(0.42, 0.48, 0.26, 12),
       new THREE.MeshBasicMaterial({ color: 0x0c1b20 })
     );
     darkOpening.rotation.x = Math.PI * 0.5;
-    darkOpening.position.set(lipX2, spoutY + 0.12, northOffset.z + northLocalR - troughLen + 0.72);
+    darkOpening.position.set(lipX2, spoutY + 0.12, northOffset.z + northLocalR - troughLen + 0.76);
     springGroup.add(darkOpening);
 
-    // Framing mossy rocks right beside the trough rim
-    for (const spec of [
-      [-1.12, spoutY - 0.02, northOffset.z + northLocalR - 1.4, 0.52],
-      [1.14, spoutY + 0.04, northOffset.z + northLocalR - 0.9, 0.48],
-      [-0.95, spoutY - 0.06, northOffset.z + northLocalR - 0.1, 0.36],
-      [0.98, spoutY - 0.06, northOffset.z + northLocalR - 0.05, 0.38],
+    // Sculpted jagged limestone side boulders framing the trough rim organically
+    for (const [rx, ry, rz, rs, seedR] of [
+      [-1.08, spoutY - 0.04, northOffset.z + northLocalR - 1.55, 0.48, 1.3],
+      [1.10, spoutY + 0.02, northOffset.z + northLocalR - 1.05, 0.46, 2.7],
+      [-0.92, spoutY - 0.08, northOffset.z + northLocalR - 0.18, 0.34, 4.1],
+      [0.95, spoutY - 0.08, northOffset.z + northLocalR - 0.12, 0.36, 5.5],
     ]) {
-      const rock = new THREE.Mesh(new THREE.IcosahedronGeometry(spec[3], 1), carvedStoneMat);
-      rock.scale.set(1.15, 0.75, 1.15);
-      rock.position.set(lipX2 + spec[0], spec[1], spec[2]);
+      const rGeo = new THREE.IcosahedronGeometry(rs, 2);
+      const rp = rGeo.attributes.position;
+      for (let k = 0; k < rp.count; k++) {
+        const vx = rp.getX(k), vy = rp.getY(k), vz = rp.getZ(k);
+        const n = 0.76 + 0.26 * Math.sin(vx * 5.2 + seedR) * Math.cos(vz * 4.8 + vy * 3.1);
+        rp.setXYZ(k, vx * n, vy * n, vz * n);
+      }
+      rGeo.computeVertexNormals();
+      const rock = new THREE.Mesh(rGeo, carvedStoneMat);
+      rock.scale.set(1.22, 0.66, 1.24);
+      rock.position.set(lipX2 + rx, ry, rz);
+      rock.rotation.set(0.12 * seedR, seedR * 0.9, 0.08 * seedR);
       rock.castShadow = true;
       rock.receiveShadow = true;
       springGroup.add(rock);
@@ -354,7 +378,7 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
     }));
 
     const northRollers = [];
-    buildCrestFoamRollers(lipX2, spoutY + 0.04, lipZ2, 1.15, 3, foamMat, northRollers, rng);
+    buildCrestFoamRollers(lipX2, spoutY + 0.04, lipZ2, 1.15, 5, foamMat, northRollers, rng);
     for (const r of northRollers) {
       springGroup.add(r);
       foamRollers.push(r);

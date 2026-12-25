@@ -668,7 +668,12 @@ export function buildFloraSystem(sharedUniforms, shrineOffset, islandOffsets) {
     for (let k = 0; k < 3; k++) {
       const px = mx + (rng() - 0.5) * 0.65;
       const pz = mz + (rng() - 0.5) * 0.65;
-      const py = sampleMainTopHeight(px, pz) - 0.03;
+      const rawY = sampleMainTopHeight(px, pz);
+      if (rawY < WATER_LEVEL + 0.35) continue;
+      const mSlope = Math.abs(sampleMainTopHeight(px + 0.3, pz) - sampleMainTopHeight(px - 0.3, pz))
+                   + Math.abs(sampleMainTopHeight(px, pz + 0.3) - sampleMainTopHeight(px, pz - 0.3));
+      if (mSlope > 0.36) continue;
+      const py = rawY - 0.03;
       const sc = 0.72 + rng() * 0.78;
       const mg = new THREE.Group();
       mg.position.set(px, py, pz);
@@ -697,6 +702,8 @@ export function buildFloraSystem(sharedUniforms, shrineOffset, islandOffsets) {
     if (r > getMainIslandRadiusAt(ang) - 1.15) continue;
     if (Math.hypot(pt.x - PAVILION_POS.x, pt.y - PAVILION_POS.z) < 4.1) continue;
     if (samplePathMask(pt.x, pt.y) > 0.35) continue;
+    // Keep North Bridge entrance abutment clear so grass & flowers never poke through the stone slab
+    if (pt.x > 8.6 && pt.x < 12.8 && pt.y > -22.2 && pt.y < -17.4) continue;
     const h = sampleMainTopHeight(pt.x, pt.y);
     if (h < WATER_LEVEL + 0.12) continue;
     // Skip steep stream banks / cliff walls so grass blades never poke sideways out of dirt!

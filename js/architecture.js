@@ -175,6 +175,54 @@ function makeStoneToroLantern(x, z, y, stoneMat, darkStoneMat, lanternMat, paren
   return g;
 }
 
+// Proper bracketed Japanese bridge lantern post: stone plinth seated flush on coping cap,
+// tapered timber post with brass finial cap, cantilevered inward arm + knee brace suspending lantern cleanly!
+function addBridgeLanternStandard(bg, basePt, right, side, timberMat, stoneMat, brassMat, lanternMat) {
+  const std = new THREE.Group();
+  const copingTopY = basePt.y + 0.56;
+  std.position.set(basePt.x, copingTopY, basePt.z);
+
+  const plinth = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.14, 0.28), stoneMat);
+  plinth.position.y = 0.05;
+  plinth.castShadow = true;
+  std.add(plinth);
+
+  const postH = 1.92;
+  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.082, postH, 8), timberMat);
+  post.position.y = 0.10 + postH * 0.5;
+  post.castShadow = true;
+  std.add(post);
+
+  const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.088, 0.06, 8), brassMat);
+  collar.position.y = 0.10 + postH;
+  std.add(collar);
+
+  const finial = new THREE.Mesh(new THREE.ConeGeometry(0.092, 0.16, 8), brassMat);
+  finial.position.y = 0.10 + postH + 0.11;
+  std.add(finial);
+
+  // Inward-projecting horizontal arm + diagonal knee brace so the lantern hangs in open air above the walkway!
+  const inward = right.clone().multiplyScalar(-side);
+  const armLen = 0.44;
+  const armY = 0.10 + postH - 0.14;
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.075, armLen), timberMat);
+  arm.position.set(inward.x * (armLen * 0.5), armY, inward.z * (armLen * 0.5));
+  arm.rotation.y = Math.atan2(inward.x, inward.z);
+  arm.castShadow = true;
+  std.add(arm);
+
+  const braceStart = new THREE.Vector3(0, armY - 0.28, 0);
+  const braceEnd = new THREE.Vector3(inward.x * (armLen * 0.65), armY - 0.02, inward.z * (armLen * 0.65));
+  const brace = new THREE.Mesh(
+    new THREE.TubeGeometry(new THREE.LineCurve3(braceStart, braceEnd), 2, 0.024, 5, false),
+    timberMat
+  );
+  std.add(brace);
+
+  makeLantern(inward.x * (armLen - 0.04), armY - 0.03, inward.z * (armLen - 0.04), lanternMat, brassMat, std);
+  bg.add(std);
+}
+
 export function buildArchitectureSystem(sharedUniforms, shrineOffset, islandOffsets) {
   const group = new THREE.Group();
   const deckBoxes = [];
@@ -414,22 +462,20 @@ export function buildArchitectureSystem(sharedUniforms, shrineOffset, islandOffs
     onMidpoint: ({ group: bg, midPt, right, deckWidth }) => {
       for (const side of [-1, 1]) {
         const baseP = midPt.clone().addScaledVector(right, side * (deckWidth * 0.5 - 0.08));
-        const lPost = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.65, 0.16), timberMat);
-        lPost.position.set(baseP.x, baseP.y + 0.85, baseP.z);
-        bg.add(lPost);
-        makeLantern(baseP.x, baseP.y + 1.65, baseP.z, lanternMat, brassMat, bg);
+        addBridgeLanternStandard(bg, baseP, right, side, timberMat, darkStoneMat, brassMat, lanternMat);
       }
     },
   });
   group.add(bridgeGroup);
-  for (let i = 0; i < 8; i++) {
-    const t = (i + 0.5) / 8;
+  const eastLen = eastDeckCurve.getLength();
+  for (let i = 0; i < 16; i++) {
+    const t = (i + 0.5) / 16;
     const p = eastDeckCurve.getPointAt(t);
     const tg = eastDeckCurve.getTangentAt(t);
     const slope = Math.atan2(tg.y, Math.hypot(tg.x, tg.z));
     deckBoxes.push({
       pos: p,
-      half: new THREE.Vector3(1.12, 0.2, eastDeckCurve.getLength() / 16 + 0.15),
+      half: new THREE.Vector3(1.12, 0.16, eastLen / 32 + 0.14),
       rotation: new THREE.Euler(-slope, eastYaw, 0, 'YXZ'),
     });
   }
@@ -854,55 +900,54 @@ export function buildArchitectureSystem(sharedUniforms, shrineOffset, islandOffs
   // =========================================================
   // 6b. NORTH BELL-ARCH SKYBRIDGE (connects Main Island North Rim -> Bell-Arch Outpost!)
   // =========================================================
-  // Anchor North Skybridge on the east side of the springhead so it lands cleanly on open grass beside the waterfall!
-  const nMainAng = Math.atan2(-20.0, 10.5);
-  const nMainR = getMainIslandRadiusAt(nMainAng) - 1.2;
+  // Anchor North Skybridge cleanly on the open east meadow (far from the springhead & waterfall!)
+  // Gentle rise (~0.95m) gives a picturesque, comfortably walkable ~15 deg arch across the gap!
+  const nMainAng = Math.atan2(-19.5, 11.8);
+  const nMainR = getMainIslandRadiusAt(nMainAng) - 1.25;
   const nStartX = Math.cos(nMainAng) * nMainR;
   const nStartZ = Math.sin(nMainAng) * nMainR;
-  const nStart = new THREE.Vector3(nStartX, sampleMainTopHeight(nStartX, nStartZ) + 0.02, nStartZ);
+  const nStart = new THREE.Vector3(nStartX, sampleMainTopHeight(nStartX, nStartZ) - 0.02, nStartZ);
 
-  const nEndAng = Math.atan2(nStartZ - northOff.z, (nStartX + 1.5) - northOff.x);
+  const nEndAng = Math.atan2(nStartZ - northOff.z, (nStartX + 1.6) - northOff.x);
   const nEndR = northRadiusAt(nEndAng) - 1.5;
   const nEndLX = Math.cos(nEndAng) * nEndR;
   const nEndLZ = Math.sin(nEndAng) * nEndR;
   const nEnd = new THREE.Vector3(
     northOff.x + nEndLX,
-    northOff.y + sampleNorthTopHeight(nEndLX, nEndLZ) + 0.06,
+    northOff.y + sampleNorthTopHeight(nEndLX, nEndLZ) + 0.02,
     northOff.z + nEndLZ
   );
 
   const { group: northBridgeGroup, deckCurve: northDeckCurve, yaw: northYaw } = buildSpanArchConnector({
     start: nStart,
     end: nEnd,
-    rise: 2.15,
-    deckWidth: 2.1,
-    deckThickness: 0.36,
-    deckSegs: 26,
-    ribCrownOffset: 0.14,
-    ribEndDrop: 0.55,
-    ribRadius: 0.25,
-    pierHeight: 2.2,
+    rise: 0.95,
+    deckWidth: 2.2,
+    deckThickness: 0.34,
+    deckSegs: 28,
+    ribCrownOffset: 0.12,
+    ribEndDrop: 0.52,
+    ribRadius: 0.24,
+    pierHeight: 2.0,
     stoneMat,
     darkStoneMat,
     onMidpoint: ({ group: bg, midPt, right, deckWidth }) => {
       for (const side of [-1, 1]) {
         const bp = midPt.clone().addScaledVector(right, side * (deckWidth * 0.5 - 0.08));
-        const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.72, 0.14), timberMat);
-        post.position.set(bp.x, bp.y + 0.88, bp.z);
-        bg.add(post);
-        makeLantern(bp.x, bp.y + 1.72, bp.z, lanternMat, brassMat, bg);
+        addBridgeLanternStandard(bg, bp, right, side, timberMat, darkStoneMat, brassMat, lanternMat);
       }
     },
   });
   group.add(northBridgeGroup);
-  for (let i = 0; i < 8; i++) {
-    const t = (i + 0.5) / 8;
+  const northLen = northDeckCurve.getLength();
+  for (let i = 0; i < 16; i++) {
+    const t = (i + 0.5) / 16;
     const p = northDeckCurve.getPointAt(t);
     const tg = northDeckCurve.getTangentAt(t);
     const slope = Math.atan2(tg.y, Math.hypot(tg.x, tg.z));
     deckBoxes.push({
       pos: p,
-      half: new THREE.Vector3(1.08, 0.2, northDeckCurve.getLength() / 16 + 0.15),
+      half: new THREE.Vector3(1.12, 0.16, northLen / 32 + 0.14),
       rotation: new THREE.Euler(-slope, northYaw, 0, 'YXZ'),
     });
   }

@@ -14,7 +14,7 @@ import { buildEffectsSystem } from './effects.js';
 import { createPhysicsWorld } from './physics.js';
 import { createSpatialAudioEngine } from './audio.js';
 import { createElementalEngine } from './elements.js';
-import { createAnimalSystem } from './animals.js';
+import { createAnimalSystem, ANIMAL_STATE_LABELS } from './animals.js';
 
 // =========================================================
 // Renderer, Scene, Camera, Linear HDR Post-Processing
@@ -190,8 +190,69 @@ const wildlife = createAnimalSystem({
   sharedUniforms,
   getDynamicBodies: () => physicsWorld?.bodies ?? [],
   getActiveFires: () => elements.getActiveFires(),
+  solidObstacles: [...arch.solidCylinders, ...trunkColliders, ...obstacleColliders],
+  trees: groundableProps,
+  campfirePos: arch.campfireWorldPos,
   audio,
 });
+
+// Third-Person Animal Follow Camera State
+const ANIMAL_ORDER = ['RedFoxEast', 'RedFoxWest', 'Kitsune', 'SilverFox', 'ChestnutHorse', 'PalominoHorse', 'PondDuck1', 'PondDuck2', 'PondDuck3'];
+let followAnimalName = null;
+let followSnapPending = false;
+let followYawOffset = 0.25;
+let followPitchOffset = 0.26;
+let followDist = 4.2;
+let followDragging = false;
+let followLastX = 0, followLastY = 0;
+let lastFollowHudText = '';
+const _followPosL = new THREE.Vector3();
+const _followLookL = new THREE.Vector3();
+const _followCamL = new THREE.Vector3();
+const _followWorldPos = new THREE.Vector3();
+const _followWorldLook = new THREE.Vector3();
+const followReadout = document.querySelector('#follow-readout');
+
+function defaultFollowDistFor(species) {
+  return species === 'horse' ? 6.2 : species === 'duck' ? 2.8 : 4.2;
+}
+
+function setFollowAnimal(name, silent = false) {
+  if (!name) {
+    if (!followAnimalName) return;
+    followAnimalName = null;
+    if (followReadout) followReadout.textContent = 'Free Cam';
+    lastFollowHudText = 'Free Cam';
+    document.querySelectorAll('#animal-follow-buttons .chip').forEach((el) => el.classList.remove('active'));
+    if (!walkMode) {
+      controls.enabled = true;
+      clearOrbitMomentum();
+    }
+    if (!silent) showToast('Exited Animal POV');
+    return;
+  }
+  const targetAnimal = wildlife.getAnimalByName(name);
+  if (!targetAnimal) {
+    if (!silent) showToast('Wildlife still loading…');
+    return;
+  }
+  if (walkMode) setWalkMode(false);
+  tourActive = false;
+  btnTour.classList.remove('active');
+  btnTour.textContent = 'Free Orbit';
+  activeShotTransition = null;
+  controls.enabled = false;
+  followAnimalName = name;
+  followSnapPending = true;
+  followYawOffset = 0.3;
+  followPitchOffset = targetAnimal.species === 'duck' ? 0.46 : 0.24;
+  followDist = defaultFollowDistFor(targetAnimal.species);
+  document.querySelectorAll('#animal-follow-buttons .chip').forEach((el) => {
+    el.classList.toggle('active', el.dataset.animal === name);
+  });
+  document.querySelectorAll('#shot-buttons .chip').forEach((el) => el.classList.remove('active'));
+  if (!silent) showToast(`Following ${targetAnimal.label} (3P POV) · Drag orbit · Scroll zoom · Esc exit`);
+}
 
 // =========================================================
 // Interactive Camera: OrbitControls + WASD Free-Fly + Cinema Tour
@@ -228,6 +289,10 @@ function clearOrbitMomentum() {
 // Instant intuitive wheel & laptop trackpad pinch-to-zoom (prevents browser page zoom on ctrl+wheel!)
 function zoomByFactor(factor) {
   if (walkMode) return;
+  if (followAnimalName) {
+    followDist = THREE.MathUtils.clamp(followDist * factor, 1.8, 18.0);
+    return;
+  }
   if (tourActive) setTour(false);
   activeShotTransition = null;
   controls.enabled = true;
@@ -269,7 +334,7 @@ const SHOTS = {
   pavilion: { pos: [-26.0, 15.0, 12.5],   target: [-8.6, 7.2, -6.8] },
   bridge:   { pos: [29.5, 13.5, 28.5],    target: [28.0, 4.4, 1.4] },
   orchard:  { pos: [-62.0, 14.5, 22.0],   target: [-42.5, 3.6, 2.8] },
-  outpost:  { pos: [14.0, 15.5, -56.5],   target: [-3.2, 8.6, -38.8] },
+  outpost:  { pos: [14.0, 13.6, -56.5],   target: [-3.2, 6.75, -38.8] },
   skiff:    { pos: [-34.0, 10.5, 32.0],   target: [-19.5, 4.0, 16.5] },
   under:    { pos: [-36.0, -24.0, 40.0],  target: [-2.5, -14.0, 8.0] },
   canopy:   { pos: [34.0, 38.0, -38.0],   target: [-1.0, 4.2, -2.0] },
@@ -456,6 +521,7 @@ function showToast(msg) {
 }
 
 function setTour(on) {
+  if (on && followAnimalName) setFollowAnimal(null, true);
   tourActive = on;
   btnTour.classList.toggle('active', on);
   btnTour.textContent = on ? 'Cinema Tour' : 'Free Orbit';
@@ -469,6 +535,7 @@ function setTour(on) {
 function jumpToShot(name) {
   const shot = SHOTS[name];
   if (!shot) return;
+  if (followAnimalName) setFollowAnimal(null, true);
   if (walkMode) setWalkMode(false);
   tourActive = false;
   btnTour.classList.remove('active');
@@ -506,6 +573,10 @@ btnPanel.addEventListener('click', () => {
 document.querySelectorAll('#shot-buttons .chip').forEach((btn) => {
   btn.addEventListener('click', () => jumpToShot(btn.dataset.shot));
 });
+document.querySelectorAll('#animal-follow-buttons .chip').forEach((btn) => {
+  btn.addEventListener('click', () => setFollowAnimal(btn.dataset.animal));
+});
+document.querySelector('#btn-follow-exit')?.addEventListener('click', () => setFollowAnimal(null));
 
 timeSlider.addEventListener('input', (e) => {
   timeOfDay = parseFloat(e.target.value);
@@ -643,6 +714,7 @@ function setWalkMode(on) {
     showToast('Physics still loading…');
     return;
   }
+  if (on && followAnimalName) setFollowAnimal(null, true);
   walkMode = on;
   btnWalk?.classList.toggle('active', on);
   if (on) {
@@ -679,16 +751,26 @@ canvas.addEventListener('pointerdown', (e) => {
     walkDragging = true;
     walkLastX = e.clientX;
     walkLastY = e.clientY;
+  } else if (followAnimalName) {
+    followDragging = true;
+    followLastX = e.clientX;
+    followLastY = e.clientY;
   }
 });
 window.addEventListener('pointermove', (e) => {
-  if (!walkMode || !walkDragging) return;
-  walkYaw -= (e.clientX - walkLastX) * 0.0045;
-  walkPitch = THREE.MathUtils.clamp(walkPitch - (e.clientY - walkLastY) * 0.004, -1.1, 1.1);
-  walkLastX = e.clientX;
-  walkLastY = e.clientY;
+  if (walkMode && walkDragging) {
+    walkYaw -= (e.clientX - walkLastX) * 0.0045;
+    walkPitch = THREE.MathUtils.clamp(walkPitch - (e.clientY - walkLastY) * 0.004, -1.1, 1.1);
+    walkLastX = e.clientX;
+    walkLastY = e.clientY;
+  } else if (followAnimalName && followDragging) {
+    followYawOffset -= (e.clientX - followLastX) * 0.006;
+    followPitchOffset = THREE.MathUtils.clamp(followPitchOffset + (e.clientY - followLastY) * 0.0045, 0.06, 1.15);
+    followLastX = e.clientX;
+    followLastY = e.clientY;
+  }
 });
-window.addEventListener('pointerup', () => { walkDragging = false; });
+window.addEventListener('pointerup', () => { walkDragging = false; followDragging = false; });
 
 // Click any dynamic crate, barrel, orb, or boulder to toss it physically!
 const raycaster = new THREE.Raycaster();
@@ -783,6 +865,11 @@ window.addEventListener('keydown', (e) => {
     jumpToShot('hero');
   } else if (k === 'h') {
     document.body.classList.toggle('hud-hidden');
+  } else if (k === 'escape' && followAnimalName) {
+    setFollowAnimal(null);
+  } else if (k === '0') {
+    const idx = followAnimalName ? (ANIMAL_ORDER.indexOf(followAnimalName) + 1) % ANIMAL_ORDER.length : 0;
+    setFollowAnimal(ANIMAL_ORDER[idx]);
   } else if (k === '1') jumpToShot('hero');
   else if (k === '2') jumpToShot('falls');
   else if (k === '3') jumpToShot('pavilion');
@@ -958,9 +1045,26 @@ window.__ISLAND_DEBUG__ = {
       name: a.name,
       species: a.species,
       state: a.state,
+      sheltered: Boolean(a.sheltered),
+      shelterKind: a.shelterKind ?? null,
       clip: a.activeClip ?? null,
       pos: [Math.round(a.pos.x * 10) / 10, Math.round(a.pos.y * 10) / 10, Math.round(a.pos.z * 10) / 10],
     }));
+  },
+  setFollowAnimal(name, yawOff = null, dist = null) {
+    setFollowAnimal(name, true);
+    if (yawOff !== null) followYawOffset = yawOff;
+    if (dist !== null) followDist = dist;
+  },
+  setAnimalState(name, stateName, dur = 12.0) {
+    return wildlife.setAnimalState(name, stateName, dur);
+  },
+  getFollowState() {
+    const a = followAnimalName ? wildlife.getAnimalByName(followAnimalName) : null;
+    return a ? { name: a.name, label: a.label, state: a.state, dist: followDist } : null;
+  },
+  getDugHoles() {
+    return wildlife.getDugHoles();
   },
 };
 
@@ -1174,6 +1278,45 @@ renderer.setAnimationLoop((now) => {
     wasOnGround = physicsWorld.player.onGround;
 
     camera.lookAt(camera.position.clone().add(lookDir));
+  } else if (followAnimalName) {
+    const fa = wildlife.getAnimalByName(followAnimalName);
+    if (fa) {
+      const lookH = fa.species === 'horse' ? 0.92 : fa.species === 'duck' ? 0.16 : 0.42;
+      const sinkAdj = fa.state === 'sleep' ? (fa.species === 'horse' ? -0.35 : -0.18) : fa.state === 'sit' ? -0.08 : 0.0;
+      _followLookL.set(fa.pos.x, fa.pos.y + Math.max(0.14, lookH + sinkAdj), fa.pos.z);
+      const camYaw = fa.heading + Math.PI + followYawOffset;
+      const hDist = Math.cos(followPitchOffset) * followDist;
+      const vDist = Math.sin(followPitchOffset) * followDist;
+      _followPosL.set(
+        fa.pos.x + Math.sin(camYaw) * hDist,
+        fa.pos.y + lookH + vDist,
+        fa.pos.z + Math.cos(camYaw) * hDist
+      );
+      if (physicsWorld && !window.__SKIP_CAM_SPRING__) {
+        _followCamL.copy(physicsWorld.constrainCameraLocal(_followLookL, _followPosL, rawDt, 0.55));
+      } else {
+        _followCamL.copy(_followPosL);
+      }
+      _followWorldPos.copy(_followCamL); islandRoot.localToWorld(_followWorldPos);
+      _followWorldLook.copy(_followLookL); islandRoot.localToWorld(_followWorldLook);
+      if (followSnapPending) {
+        camera.position.copy(_followWorldPos);
+        controls.target.copy(_followWorldLook);
+        followSnapPending = false;
+      } else {
+        const lerpAlpha = 1 - Math.exp(-rawDt * 6.5);
+        camera.position.lerp(_followWorldPos, lerpAlpha);
+        controls.target.lerp(_followWorldLook, lerpAlpha);
+      }
+      camera.lookAt(controls.target);
+      orbitDesiredPos.copy(camera.position);
+      const stLabel = ANIMAL_STATE_LABELS[fa.state] || fa.state;
+      const nextText = `${fa.label} · ${stLabel}`;
+      if (followReadout && nextText !== lastFollowHudText) {
+        followReadout.textContent = nextText;
+        lastFollowHudText = nextText;
+      }
+    }
   } else {
     // Strictly exclusive camera mode ownership — ZERO fighting between Tour, Transitions, OrbitControls & Spring-Arm!
     if (activeShotTransition) {

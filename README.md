@@ -12,9 +12,11 @@ Run locally or deploy straight to **Vercel**, **Netlify**, or **Render** as a st
 - **Autonomous Rigged & Textured Wildlife (`js/animals.js`)**
   - **4 Animated Foxes (`fox.glb` via `SkeletonUtils.clone`)**: 2 Red Foxes on the main meadows, a luminous ivory-gold **Shrine Kitsune** with a trailing spirit halo, and a Silver Orchard Fox — crossfading between `Survey`, `Walk`, and `Run`.
   - **2 Wild Highland Horses (`horse.glb`)**: animated gallop rigs with procedural chestnut bay and dappled palomino PBR coat textures.
-  - **3 Tarn Pond Ducks (`duck.glb`)**: swimming waterfowl flock with wake ripples, foraging head-dips, cohesion/separation steering, and rain quacks.
+  - **3 Tarn Pond Ducks (`duck.glb`)**: full-size (`0.74 m`, accounting for the asset's built-in `0.01` root matrix) waterfowl flock with wake ripples, foraging head-dips, preening, sleep-floating, cohesion/separation steering, and rain quacks.
   - **12 Rigged Flying Birds** (`stork.glb`, `parrot.glb`, `flamingo.glb`) + **6 plump PBR Fish** (`fish.glb`) gliding on centripetal Catmull-Rom loops + **12 alpha-cutout butterflies**.
-  - **FSM + Steering AI**: animals wander meadows, seek the tarn to drink, graze/survey, playfully nudge physics crates and relics, **sprint away from active fires (`flee_fire`)**, gallop in Typhoon gusts, darken in Monsoon rain, and frost lightly in Winter.
+  - **Skeletal Wildlife Behaviors & Persistent Dug Holes**: additive bone articulation on `fox.glb` powers alternating front-leg digging strokes (carving persistent, seasonally tinted 3D overturned-soil holes that wash smooth in rain), folded rear haunches when sitting, curled donut sleeping poses, and sweeping sniffing heads. Horses ease into a calm resting pose when sleeping; all land animals enforce static obstacle collision sensors, animal-to-animal separation, hard dry-land shoreline barriers, and gentle mass-scaled prop nudges.
+  - **Distinct 5-Season Weather AI**: **Summer** drives animals toward cool tree shade & faster thirst; **Monsoon** wakes open sleepers to shelter under the Tea Gazebo, Windmill eave, or healthy leafy canopies (with 70% drier coats); **Winter** lets foxes play & dig in snow with frosty breath wisps while sleeping near the campfire or under cover; **Typhoon** blocks sleep entirely, prefers solid roofed sheds over swaying trees, and crouches bracing the wind (`Bracing Storm`).
+  - **Third-Person Animal Follow POV**: dedicated **Wildlife 3P POV** selector (`0` cycles all 9 animals, `Esc` exits) with instant camera snap, live behavior status readout, drag-to-orbit, scroll/pinch zoom, and eye-bubble anti-clipping.
 - **Linear HDR Visual & Shader Pipeline (`js/shaders.js`)**
   - **HalfFloat HDR `EffectComposer`** → half-resolution `UnrealBloomPass` → ACES Filmic `OutputPass`.
   - **Triplanar karst terrain shader** with limestone strata bands, `F2 - F1` rock fracture cracks, height-blended meadow/cobble/cliff/wet-bed splatting, hanging moss, rain-splattered flat puddles (matte rain-dampened turf, zero glass glare), animated Voronoi riverbed caustics, localized ground scorch zones, Summer drought patches, Typhoon dust, and accumulating Winter snow.
@@ -30,7 +32,7 @@ Run locally or deploy straight to **Vercel**, **Netlify**, or **Render** as a st
   - **3 Unique Elemental Solstice Relics (Zero Orb Spam)**: **Tide** (aquamarine — douses fires & waters stumps), **Ember** (amber — dries wet wood & radiates warmth), and **Bloom** (rose quartz — cleans scorch ash & bursts spring petals).
 - **Rapier3D WASM Physics Engine (`js/physics.js`)**
   - Static trimesh colliders for all 5 islands & stepping stones, oriented box colliders for all bridges/decks/gazebo/jetty, cylinder colliders for trunks/pillars/tower, sphere colliders for boulders.
-  - Fixed-timestep accumulator, seasonal friction (`0.75` dry → `0.42` Monsoon → `0.14` Winter ice), Typhoon wind drag impulses, low-G toggle, click-to-toss raycast impulses, **"Rules of Nature"** startup raycast grounding audit (`terrainHandles` filter after initial `world.step()`), and **safe body-cap recycling** (`onRemoveBody` purges flame rigs, ash mounds, saplings & cloned materials before freeing WASM bodies).
+  - Fixed-timestep accumulator, seasonal friction (`0.75` dry → `0.42` Monsoon → `0.14` Winter ice), Typhoon wind drag impulses, low-G toggle, click-to-toss raycast impulses, **"Rules of Nature"** startup raycast grounding audit (`terrainHandles` filter after initial `world.step()`), **safe body-cap recycling** (`onRemoveBody` purges flame rigs, ash mounds, saplings & cloned materials before freeing WASM bodies), and **slope-aware Walk Mode** (`hit.normal.y >= 0.55` bypass so arched stone bridges climb effortlessly).
   - Decoupled **OrbitControls** (`orbitDesiredPos`) + local **camera-eye bubble anti-clipping** (zero feedback tug-of-war or target-ray teleports), plus smooth mouse wheel, laptop trackpad pinch (`ctrl+wheel`), mobile two-finger pinch, `+/-` zoom, WASD free-fly, and first-person Walk Mode.
 - **Dynamic Seasons & Time of Day** — `Spring`, `Summer`, `Monsoon`, `Winter`, and `Typhoon` (plus `Auto Cycle Seasons` and continuous `Dawn → Golden → Dusk → Night` lighting, twinkling stars, crescent moon, lightning flashes, rain streaks, snowflakes, and swirling storm dust).
 - **3D HRTF Spatial Audio & Adaptive BGM (`js/audio.js`)**
@@ -112,6 +114,7 @@ visual-island/
 | **Click crate / barrel / relic / boulder** | Toss physically with impulse |
 | **`B` / `O` / `G` / `P`** | Drop crate / recall elemental relic / wind gust / reset props |
 | **`F` / `U`** | Ignite dry wood or tree / rain splash (douse & regrow stumps) |
+| **`0` / `Esc`** | Cycle third-person Animal Follow POV / exit to Free Orbit |
 | **`1–9`** | Camera presets (`Hero`, `Waterfall`, `Windmill`, `Bridge`, `Orchard`, `Outpost`, `Skiff`, `Underside`, `Canopy`) |
 | **`C` / `Space` / `M` / `H`** | Cinema Tour / Pause / Audio On-Off / Hide HUD |
 

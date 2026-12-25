@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Solstice Terrace — Floating Archipelago</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.186.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.0/examples/jsm/",
+        "@dimforge/rapier3d-compat": "https://cdn.jsdelivr.net/npm/@dimforge/rapier3d-compat/+esm"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div id="vignette" aria-hidden="true"></div>
+
+  <header id="title-badge">
+    <div class="title-main">Solstice Terrace</div>
+    <div class="title-sub">Floating Archipelago · Rapier3D Physics · <span id="perf-readout">-- fps</span></div>
+  </header>
+
+  <div id="hud-toggle-row">
+    <button id="btn-audio" class="pill-btn" title="Enable 3D HRTF Spatial Audio & BGM (M)">Sound Off</button>
+    <button id="btn-walk" class="pill-btn" title="Toggle first-person Walk Mode with collision & jumping (V)">Walk Mode</button>
+    <button id="btn-play" class="pill-btn active" title="Play / Pause animation (Space)">Pause</button>
+    <button id="btn-tour" class="pill-btn active" title="Toggle cinematic camera tour (C)">Cinema Tour</button>
+    <button id="btn-record" class="pill-btn record-btn" title="Record WebM video from canvas">Record Video</button>
+    <button id="btn-panel" class="pill-btn" title="Toggle controls (H)">Controls</button>
+  </div>
+
+  <aside id="control-panel">
+    <div class="panel-section">
+      <div class="section-label">Camera Shots</div>
+      <div class="chip-grid" id="shot-buttons">
+        <button data-shot="hero" class="chip active">Hero</button>
+        <button data-shot="falls" class="chip">Waterfall</button>
+        <button data-shot="pavilion" class="chip">Windmill</button>
+        <button data-shot="bridge" class="chip">Bridge</button>
+        <button data-shot="orchard" class="chip">Orchard</button>
+        <button data-shot="outpost" class="chip">Outpost</button>
+        <button data-shot="skiff" class="chip">Skiff</button>
+        <button data-shot="under" class="chip">Underside</button>
+        <button data-shot="canopy" class="chip">Canopy</button>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="section-label">
+        <span>Rapier3D Physics</span>
+        <span id="physics-readout" class="readout">Loading…</span>
+      </div>
+      <div class="chip-grid four" id="physics-actions">
+        <button id="btn-crate" class="chip" title="Drop wooden crate (B)">+ Crate</button>
+        <button id="btn-orb" class="chip" title="Recall Tide / Ember / Bloom elemental relic (O)">Relic</button>
+        <button id="btn-gust" class="chip" title="Trigger wind impulse (G)">Gust</button>
+        <button id="btn-reset-props" class="chip" title="Reset physics props (P)">Reset</button>
+      </div>
+      <div style="margin-top:8px;">
+        <label class="switch-label">
+          <input id="lowg-toggle" type="checkbox" />
+          <span>Low-G Sky Float</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="section-label">
+        <span>Seasons &amp; Weather</span>
+        <span id="season-readout" class="readout">Spring</span>
+      </div>
+      <div class="chip-grid" id="season-buttons">
+        <button data-season="spring" class="chip active">Spring</button>
+        <button data-season="summer" class="chip">Summer</button>
+        <button data-season="monsoon" class="chip">Monsoon</button>
+        <button data-season="winter" class="chip">Winter</button>
+        <button data-season="typhoon" class="chip">Typhoon</button>
+      </div>
+      <div style="margin-top:8px;">
+        <label class="switch-label">
+          <input id="season-auto" type="checkbox" />
+          <span>Auto Cycle Seasons</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="section-label">
+        <span>Biome Cycle</span>
+        <span id="elem-readout" class="readout">Calm</span>
+      </div>
+      <div class="chip-grid">
+        <button id="btn-ignite" class="chip" title="Ignite dry crate or tree (F)">Ignite</button>
+        <button id="btn-splash" class="chip" title="Douse with water &amp; grow trees (U)">Rain Splash</button>
+        <button id="btn-elem-reset" class="chip" title="Restore burned wood &amp; dry props">Restore</button>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="section-label">
+        <span>Time of Day</span>
+        <span id="time-readout" class="readout">Golden</span>
+      </div>
+      <input id="time-slider" type="range" min="0" max="1" step="0.002" value="0.34" />
+      <div class="chip-grid four" id="time-presets">
+        <button data-time="0.14" class="chip">Dawn</button>
+        <button data-time="0.34" class="chip active">Golden</button>
+        <button data-time="0.58" class="chip">Dusk</button>
+        <button data-time="0.86" class="chip">Night</button>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="section-label">
+        <span>Wind</span>
+        <span id="wind-readout" class="readout">1.0x</span>
+      </div>
+      <input id="wind-slider" type="range" min="0" max="2.5" step="0.05" value="1.0" />
+    </div>
+
+    <div class="panel-section">
+      <div class="section-label">
+        <span>3D Audio Mixer (HRTF)</span>
+        <span id="audio-readout" class="readout">Muted</span>
+      </div>
+      <div style="display:grid; gap:6px; font-size:10.5px; color:rgba(244,236,222,0.72);">
+        <label style="display:grid; grid-template-columns:62px 1fr; align-items:center; gap:8px;">
+          <span>Master</span><input id="vol-master" type="range" min="0" max="1" step="0.01" value="0.78" />
+        </label>
+        <label style="display:grid; grid-template-columns:62px 1fr; align-items:center; gap:8px;">
+          <span>Music</span><input id="vol-music" type="range" min="0" max="1" step="0.01" value="0.52" />
+        </label>
+        <label style="display:grid; grid-template-columns:62px 1fr; align-items:center; gap:8px;">
+          <span>Ambience</span><input id="vol-ambience" type="range" min="0" max="1" step="0.01" value="0.82" />
+        </label>
+        <label style="display:grid; grid-template-columns:62px 1fr; align-items:center; gap:8px;">
+          <span>SFX</span><input id="vol-sfx" type="range" min="0" max="1" step="0.01" value="0.90" />
+        </label>
+      </div>
+    </div>
+
+    <div class="panel-section toggle-row">
+      <label class="switch-label">
+        <input id="drift-toggle" type="checkbox" checked />
+        <span>Island Hover Drift</span>
+      </label>
+    </div>
+
+    <div class="panel-hint">
+      Scroll/Pinch zoom · V walk (WASD + Space) · Click prop toss · Drag orbit · +/- zoom · B crate · O orb · G gust · C tour · H HUD
+    </div>
+  </aside>
+
+  <div id="status-toast" role="status" aria-live="polite"></div>
+
+  <div id="loader">
+    <div class="loader-ring"></div>
+    <div class="loader-text">Building floating archipelago &amp; physics…</div>
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

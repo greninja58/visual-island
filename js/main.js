@@ -1,0 +1,1267 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+import { createSkyMaterial } from './shaders.js';
+import { buildIslandSystem, sampleMainTopHeight, samplePathMask } from './island.js';
+import { buildFloraSystem } from './flora.js';
+import { buildArchitectureSystem } from './architecture.js';
+import { buildEffectsSystem } from './effects.js';
+import { createPhysicsWorld } from './physics.js';
+import { createSpatialAudioEngine } from './audio.js';
+import { createElementalEngine } from './elements.js';
+import { createAnimalSystem } from './animals.js';
+
+// =========================================================
+// Renderer, Scene, Camera, Linear HDR Post-Processing
+// =========================================================
+const canvas = document.querySelector('#scene');
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  powerPreference: 'high-performance',
+  preserveDrawingBuffer: true,
+});
+const maxNativeDPR = Math.min(window.devicePixelRatio || 1, 1.75);
+let currentDPR = Math.min(maxNativeDPR, 1.5);
+renderer.setPixelRatio(currentDPR);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+// Shadow map updated on a clean 20 Hz cadence (huge GPU win as scene scales!)
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.06;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0xdcc29e, 0.0042);
+
+const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.25, 620);
+camera.position.set(36.0, 18.0, 49.0);
+
+// Subtle procedural IBL environment for brass/water reflections
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environment = envTex;
+scene.environmentIntensity = 0.28;
+
+// Linear HDR EffectComposer (half-res bloom cuts fill-rate ~4x with identically soft filmic glow!)
+const hdrTarget = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
+  type: THREE.HalfFloatType,
+});
+const composer = new EffectComposer(renderer, hdrTarget);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(Math.max(2, Math.floor(window.innerWidth * 0.5)), Math.max(2, Math.floor(window.innerHeight * 0.5))),
+  0.22, // restrained natural filmic strength
+  0.48, // soft radius
+  1.28  // high HDR threshold so only lanterns, beacon, sun glints & fireflies bloom cleanly
+);
+composer.addPass(bloomPass);
+composer.addPass(new OutputPass());
+
+// =========================================================
+// Shared Atmospheric & Time-of-Day Uniforms
+// =========================================================
+const sharedUniforms = {
+  uTime: { value: 0 },
+  uWind: { value: 1.0 },
+  uSunDir: { value: new THREE.Vector3(0.55, 0.42, 0.72).normalize() },
+  uZenithColor: { value: new THREE.Color(0x1f4b86) },
+  uHorizonColor: { value: new THREE.Color(0xe9ba82) },
+  uBottomColor: { value: new THREE.Color(0x28384c) },
+  uSunColor: { value: new THREE.Color(0xffdfa3) },
+  uNightFactor: { value: 0.0 },
+  uDryness: { value: 0.0 },
+  uRain: { value: 0.0 },
+  uSnowAccum: { value: 0.0 },
+  uStorm: { value: 0.0 },
+  // 4 localized ground scorch zones: (x, z, radius, intensity 0..1)
+  uScorch0: { value: new THREE.Vector4(0, 0, 1, 0) },
+  uScorch1: { value: new THREE.Vector4(0, 0, 1, 0) },
+  uScorch2: { value: new THREE.Vector4(0, 0, 1, 0) },
+  uScorch3: { value: new THREE.Vector4(0, 0, 1, 0) },
+};
+
+// Sky dome
+const skyMesh = new THREE.Mesh(
+  new THREE.SphereGeometry(260, 40, 24),
+  createSkyMaterial(sharedUniforms)
+);
+scene.add(skyMesh);
+
+// Lighting rig: Directional Sun (shadow caster) + Hemisphere Bounce GI + Rim Fill
+const hemiLight = new THREE.HemisphereLight(0xaad0ff, 0x5c4832, 0.92);
+scene.add(hemiLight);
+
+const sunLight = new THREE.DirectionalLight(0xffe1ad, 3.1);
+sunLight.position.set(22, 18, 16);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.bias = -0.00045;
+sunLight.shadow.normalBias = 0.045;
+const sc = sunLight.shadow.camera;
+sc.near = 2;
+sc.far = 200;
+sc.left = -74;
+sc.right = 74;
+sc.top = 64;
+sc.bottom = -64;
+scene.add(sunLight);
+
+const rimLight = new THREE.DirectionalLight(0x7caad9, 0.65);
+rimLight.position.set(-20, 6, -18);
+scene.add(rimLight);
+
+// =========================================================
+// Build Floating Archipelago World (attached to hover root)
+// =========================================================
+const islandRoot = new THREE.Group();
+scene.add(islandRoot);
+
+const { group: islandGeo, floatingShards, shrineOffset, islandOffsets, colliderMeshes, obstacleColliders } = buildIslandSystem(sharedUniforms);
+islandRoot.add(islandGeo);
+
+const { group: floraGroup, vineGroup, trunkColliders, groundableProps, flowerLifecycle } = buildFloraSystem(sharedUniforms, shrineOffset, islandOffsets);
+islandRoot.add(floraGroup);
+
+const arch = buildArchitectureSystem(sharedUniforms, shrineOffset, islandOffsets);
+islandRoot.add(arch.group);
+
+const fx = buildEffectsSystem(sharedUniforms, arch.chimneyWorldPos, arch.campfireWorldPos, islandOffsets.north);
+islandRoot.add(fx.group);
+scene.add(fx.worldFXGroup);
+
+// 3D HRTF Spatial Audio & Adaptive Time-of-Day BGM Engine
+const audio = createSpatialAudioEngine();
+
+// Lightweight Data-Driven Elemental Physics & Chemistry Engine (Fire · Water · Air · Stone · Flora)
+const elemReadoutEl = document.querySelector('#elem-readout');
+const elements = createElementalEngine({
+  parentGroup: islandRoot,
+  sharedUniforms,
+  campfirePos: arch.campfireWorldPos,
+  scorchUniforms: [sharedUniforms.uScorch0, sharedUniforms.uScorch1, sharedUniforms.uScorch2, sharedUniforms.uScorch3],
+  flowerLifecycle,
+  sampleHeight: sampleMainTopHeight,
+  onIgnite: (worldPos) => audio.playIgnite(worldPos),
+  onSizzle: (worldPos) => audio.playSizzle(worldPos),
+});
+elements.syncTrees(groundableProps);
+
+// Async Rapier3D WASM Physics Engine (FULL static + dynamic collision + camera anti-clipping + Walk Mode!)
+let physicsWorld = null;
+const physicsReadout = document.querySelector('#physics-readout');
+createPhysicsWorld({
+  parentGroup: islandRoot,
+  colliderMeshes,
+  deckBoxes: arch.deckBoxes,
+  solidCylinders: [...arch.solidCylinders, ...trunkColliders],
+  obstacleColliders,
+  islandOffsets,
+  sampleMainTopHeight,
+  onStatus: (label) => {
+    if (physicsReadout) physicsReadout.textContent = label;
+  },
+  onImpact: (kind, worldPos, intensity) => {
+    audio.playImpact(kind, worldPos, intensity);
+  },
+  onRemoveBody: (entry) => {
+    elements.removeEntityByMesh(entry.mesh);
+  },
+}).then((pw) => {
+  physicsWorld = pw;
+  // Automatically audit & enforce Rules of Nature on every placed tree so NOTHING can ever float in mid-air!
+  pw.enforceRulesOfNature(groundableProps);
+  // Register all dynamic crates, barrels, boulders & glass orbs in the Elemental Chemistry Engine!
+  elements.syncDynamicBodies(pw.bodies);
+});
+
+// Autonomous Textured Rigged Wildlife (4 Foxes incl. Shrine Kitsune, 2 Highland Horses, 3 Tarn Ducks)
+const wildlife = createAnimalSystem({
+  parentGroup: islandRoot,
+  islandOffsets,
+  sharedUniforms,
+  getDynamicBodies: () => physicsWorld?.bodies ?? [],
+  getActiveFires: () => elements.getActiveFires(),
+  audio,
+});
+
+// =========================================================
+// Interactive Camera: OrbitControls + WASD Free-Fly + Cinema Tour
+// =========================================================
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.enableZoom = true;
+controls.zoomSpeed = 1.45;
+controls.zoomToCursor = true;
+controls.touches = {
+  ONE: THREE.TOUCH.ROTATE,
+  TWO: THREE.TOUCH.DOLLY_ROTATE,
+};
+controls.minDistance = 4.0;
+controls.maxDistance = 210;
+controls.minPolarAngle = 0.08;
+controls.maxPolarAngle = Math.PI * 0.94;
+controls.screenSpacePanning = true;
+controls.target.set(0.0, 2.0, -1.0);
+controls.update();
+
+// Decoupled unclipped OrbitControls state (prevents feedback loop / tug-of-war with anti-clipping!)
+const orbitDesiredPos = camera.position.clone();
+function clearOrbitMomentum() {
+  const prevDamp = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = prevDamp;
+  orbitDesiredPos.copy(camera.position);
+  physicsWorld?.resetCameraSpring();
+}
+
+// Instant intuitive wheel & laptop trackpad pinch-to-zoom (prevents browser page zoom on ctrl+wheel!)
+function zoomByFactor(factor) {
+  if (walkMode) return;
+  if (tourActive) setTour(false);
+  activeShotTransition = null;
+  controls.enabled = true;
+  const offset = orbitDesiredPos.clone().sub(controls.target);
+  const nextDist = THREE.MathUtils.clamp(offset.length() * factor, controls.minDistance, controls.maxDistance);
+  offset.setLength(nextDist);
+  orbitDesiredPos.copy(controls.target).add(offset);
+  camera.position.copy(orbitDesiredPos);
+}
+
+canvas.addEventListener('wheel', (e) => {
+  if (walkMode) return;
+  if (tourActive || activeShotTransition) {
+    tourActive = false;
+    btnTour.classList.remove('active');
+    btnTour.textContent = 'Free Orbit';
+    activeShotTransition = null;
+    controls.enabled = true;
+    clearOrbitMomentum();
+  }
+  // Trackpad pinch on desktop fires wheel with ctrlKey=true — prevent browser zoom & zoom scene smoothly!
+  if (e.ctrlKey) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const pinchFactor = Math.exp(Math.max(-180, Math.min(180, e.deltaY)) * 0.003);
+    zoomByFactor(pinchFactor);
+  } else {
+    // Crisp direct mouse wheel zoom (consistent across mice & trackpads!)
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const wheelFactor = Math.exp(Math.max(-180, Math.min(180, e.deltaY)) * 0.0012);
+    zoomByFactor(wheelFactor);
+  }
+}, { passive: false, capture: true });
+
+const SHOTS = {
+  hero:     { pos: [58.0, 29.0, 82.0],    target: [4.5, 4.0, -1.5] },
+  falls:    { pos: [5.5, -2.5, 55.0],     target: [-1.5, -3.5, 22.0] },
+  pavilion: { pos: [-26.0, 15.0, 12.5],   target: [-8.6, 7.2, -6.8] },
+  bridge:   { pos: [29.5, 13.5, 28.5],    target: [28.0, 4.4, 1.4] },
+  orchard:  { pos: [-62.0, 14.5, 22.0],   target: [-42.5, 3.6, 2.8] },
+  outpost:  { pos: [14.0, 15.5, -56.5],   target: [-3.2, 8.6, -38.8] },
+  skiff:    { pos: [-34.0, 10.5, 32.0],   target: [-19.5, 4.0, 16.5] },
+  under:    { pos: [-36.0, -24.0, 40.0],  target: [-2.5, -14.0, 8.0] },
+  canopy:   { pos: [34.0, 38.0, -38.0],   target: [-1.0, 4.2, -2.0] },
+  campfire: { pos: [12.4, 5.4, 12.2],     target: [8.2, 3.1, 7.8] },
+  tarn:     { pos: [4.2, 5.6, 7.5],       target: [-1.0, 2.2, 0.0] },
+  crates:   { pos: [10.8, 5.4, 10.6],     target: [6.8, 3.2, 6.4] },
+};
+
+// Smooth seamless looping Catmull-Rom cinematic camera path touring the 2x floating archipelago
+const tourPosCurve = new THREE.CatmullRomCurve3(
+  [
+    new THREE.Vector3(58.0, 28.5, 80.0),
+    new THREE.Vector3(12.0, 6.5, 64.0),
+    new THREE.Vector3(-34.0, 10.5, 36.0),
+    new THREE.Vector3(-64.0, 15.5, 18.0),
+    new THREE.Vector3(-44.0, 23.0, -32.0),
+    new THREE.Vector3(16.0, 27.0, -62.0),
+    new THREE.Vector3(62.0, 16.0, -20.0),
+    new THREE.Vector3(56.0, 8.5, 35.0),
+  ],
+  true,
+  'centripetal'
+);
+const tourTargetCurve = new THREE.CatmullRomCurve3(
+  [
+    new THREE.Vector3(-1.0, 2.5, -1.0),
+    new THREE.Vector3(-1.5, -2.5, 17.5),
+    new THREE.Vector3(-21.0, 3.6, 18.5),
+    new THREE.Vector3(-42.5, 2.8, 2.8),
+    new THREE.Vector3(-8.6, 6.2, -6.8),
+    new THREE.Vector3(-3.2, 7.0, -38.8),
+    new THREE.Vector3(28.0, 3.6, 1.4),
+    new THREE.Vector3(24.0, -1.5, 22.0),
+  ],
+  true,
+  'centripetal'
+);
+
+let isPlaying = true;
+let tourActive = true;
+let walkMode = false;
+let walkYaw = -0.35;
+let walkPitch = -0.08;
+let driftEnabled = true;
+let windStrength = 1.0;
+let baseWindStrength = 1.0;
+let timeOfDay = 0.34;
+let tourProgress = 0;
+let activeShotTransition = null;
+const keysPressed = new Set();
+
+// Dynamic lightweight Season & Weather presets affecting shaders, particles, audio & Rapier3D physics
+const SEASON_ORDER = ['spring', 'summer', 'monsoon', 'winter', 'typhoon'];
+const SEASONS = {
+  spring:  { label: 'Spring',  rain: 0.0,  snow: 0.0,  storm: 0.0,  dryness: 0.0,  windBoost: 0.0, fogTint: null,     fogMul: 1.0,  sunMul: 1.0,  skyDesat: 0.0  },
+  summer:  { label: 'Summer',  rain: 0.0,  snow: 0.0,  storm: 0.0,  dryness: 0.92, windBoost: 0.1, fogTint: 0xe3c28d, fogMul: 1.08, sunMul: 1.08, skyDesat: 0.05 },
+  monsoon: { label: 'Monsoon', rain: 0.95, snow: 0.0,  storm: 0.12, dryness: 0.0,  windBoost: 0.7, fogTint: 0x6f8291, fogMul: 1.55, sunMul: 0.56, skyDesat: 0.52 },
+  winter:  { label: 'Winter',  rain: 0.0,  snow: 0.95, storm: 0.0,  dryness: 0.0,  windBoost: 0.35, fogTint: 0xc8d8e8, fogMul: 1.38, sunMul: 0.82, skyDesat: 0.45 },
+  typhoon: { label: 'Typhoon', rain: 0.65, snow: 0.0,  storm: 1.0,  dryness: 0.0,  windBoost: 2.2, fogTint: 0x4b463d, fogMul: 2.15, sunMul: 0.34, skyDesat: 0.68 },
+};
+let activeSeason = 'spring';
+let autoCycleSeasons = false;
+let seasonCycleTimer = 0;
+let lightningFlash = 0;
+let lightningCooldown = 3.8;
+const weatherState = { rain: 0, snow: 0, storm: 0, dryness: 0, snowAccum: 0 };
+const seasonFogColor = new THREE.Color();
+const stormGrey = new THREE.Color(0x525d6b);
+
+// Keyframed time-of-day atmospheric color stops
+const TOD_STOPS = [
+  { t: 0.00, label: 'Night',  sunElev: -0.25, sunAz: -0.8, zenith: 0x070f21, horizon: 0x182b4b, bottom: 0x080f1d, sun: 0x9ec0f5, sunInt: 0.55, hemi: 0.42, night: 0.96, exp: 1.12, fog: 0x14223a },
+  { t: 0.14, label: 'Dawn',   sunElev: 0.16,  sunAz: 0.95, zenith: 0x26487a, horizon: 0xf2a57a, bottom: 0x2d354e, sun: 0xffc08c, sunInt: 2.35, hemi: 0.78, night: 0.28, exp: 1.06, fog: 0xdca082 },
+  { t: 0.34, label: 'Golden', sunElev: 0.38,  sunAz: 0.62, zenith: 0x1f5291, horizon: 0xedc28a, bottom: 0x2e4359, sun: 0xffe2a8, sunInt: 3.15, hemi: 0.95, night: 0.0,  exp: 1.04, fog: 0xdcc29e },
+  { t: 0.50, label: 'Noon',   sunElev: 0.85,  sunAz: 0.15, zenith: 0x1d68b8, horizon: 0xc2dcf2, bottom: 0x4b7096, sun: 0xfff5e0, sunInt: 3.35, hemi: 1.1,  night: 0.0,  exp: 0.98, fog: 0xbad4ea },
+  { t: 0.64, label: 'Dusk',   sunElev: 0.12,  sunAz: -0.95, zenith: 0x252d62, horizon: 0xeb7f5a, bottom: 0x222038, sun: 0xff9d66, sunInt: 2.25, hemi: 0.68, night: 0.36, exp: 1.08, fog: 0xc7775f },
+  { t: 0.84, label: 'Night',  sunElev: -0.22, sunAz: -0.85, zenith: 0x060d1d, horizon: 0x16294a, bottom: 0x070d1a, sun: 0x9ec0f5, sunInt: 0.62, hemi: 0.44, night: 0.95, exp: 1.15, fog: 0x122036 },
+  { t: 1.00, label: 'Night',  sunElev: -0.25, sunAz: -0.8, zenith: 0x070f21, horizon: 0x182b4b, bottom: 0x080f1d, sun: 0x9ec0f5, sunInt: 0.55, hemi: 0.42, night: 0.96, exp: 1.12, fog: 0x14223a },
+];
+
+const cA = new THREE.Color();
+const cB = new THREE.Color();
+const cWhite = new THREE.Color(0xffffff);
+const cFlashFog = new THREE.Color(0xcbdfff);
+const cFlashHorizon = new THREE.Color(0xc8dcff);
+const _sunDirTmp = new THREE.Vector3();
+const _lightDirTmp = new THREE.Vector3();
+const timeReadoutEl = document.querySelector('#time-readout');
+let lastTimeLabel = '';
+let lastAtmoSig = '';
+
+function applyTimeOfDay(t) {
+  let s0 = TOD_STOPS[0];
+  let s1 = TOD_STOPS[TOD_STOPS.length - 1];
+  for (let i = 0; i < TOD_STOPS.length - 1; i++) {
+    if (t >= TOD_STOPS[i].t && t <= TOD_STOPS[i + 1].t) {
+      s0 = TOD_STOPS[i];
+      s1 = TOD_STOPS[i + 1];
+      break;
+    }
+  }
+  const f = (t - s0.t) / Math.max(s1.t - s0.t, 1e-4);
+
+  const elev = THREE.MathUtils.lerp(s0.sunElev, s1.sunElev, f);
+  const az = THREE.MathUtils.lerp(s0.sunAz, s1.sunAz, f);
+  _sunDirTmp.set(Math.cos(az) * Math.cos(elev), Math.sin(elev), Math.sin(az) * Math.cos(elev)).normalize();
+  sharedUniforms.uSunDir.value.copy(_sunDirTmp);
+
+  // Keep directional light elevated gracefully even at night (moonlight angle)
+  _lightDirTmp.copy(_sunDirTmp);
+  if (_lightDirTmp.y < 0.22) {
+    _lightDirTmp.y = 0.48;
+    _lightDirTmp.x = -_lightDirTmp.x;
+    _lightDirTmp.normalize();
+  }
+  sunLight.position.copy(_lightDirTmp).multiplyScalar(32);
+
+  sharedUniforms.uZenithColor.value.copy(cA.setHex(s0.zenith)).lerp(cB.setHex(s1.zenith), f);
+  sharedUniforms.uHorizonColor.value.copy(cA.setHex(s0.horizon)).lerp(cB.setHex(s1.horizon), f);
+  sharedUniforms.uBottomColor.value.copy(cA.setHex(s0.bottom)).lerp(cB.setHex(s1.bottom), f);
+  sharedUniforms.uSunColor.value.copy(cA.setHex(s0.sun)).lerp(cB.setHex(s1.sun), f);
+  sharedUniforms.uNightFactor.value = THREE.MathUtils.lerp(s0.night, s1.night, f);
+
+  sunLight.color.copy(sharedUniforms.uSunColor.value);
+  sunLight.intensity = THREE.MathUtils.lerp(s0.sunInt, s1.sunInt, f);
+  hemiLight.intensity = THREE.MathUtils.lerp(s0.hemi, s1.hemi, f);
+  hemiLight.color.copy(sharedUniforms.uZenithColor.value).lerp(cWhite, 0.35);
+  scene.fog.color.copy(cA.setHex(s0.fog)).lerp(cB.setHex(s1.fog), f);
+  renderer.toneMappingExposure = THREE.MathUtils.lerp(s0.exp, s1.exp, f);
+
+  const nf = sharedUniforms.uNightFactor.value;
+  arch.porchLight.intensity = THREE.MathUtils.lerp(1.4, 4.4, nf);
+  arch.beaconLight.intensity = THREE.MathUtils.lerp(1.6, 6.2, nf);
+  if (arch.gazeboLight) arch.gazeboLight.intensity = THREE.MathUtils.lerp(1.2, 5.2, nf);
+  bloomPass.strength = THREE.MathUtils.lerp(0.20, 0.30, nf);
+
+  const nextLabel = f < 0.5 ? s0.label : s1.label;
+  if (timeReadoutEl && nextLabel !== lastTimeLabel) {
+    lastTimeLabel = nextLabel;
+    timeReadoutEl.textContent = nextLabel;
+  }
+
+  // Layer active season atmosphere (overcast monsoon, cool winter mist, dark typhoon dust storm + lightning flash!)
+  const sp = SEASONS[activeSeason];
+  const blendAmt = Math.max(weatherState.rain, weatherState.snow, weatherState.storm, weatherState.dryness * 0.55);
+  if (sp.fogTint && blendAmt > 0.01) {
+    seasonFogColor.setHex(sp.fogTint);
+    scene.fog.color.lerp(seasonFogColor, Math.min(0.86, blendAmt * 0.82));
+    sharedUniforms.uZenithColor.value.lerp(stormGrey, sp.skyDesat * blendAmt * 0.72);
+    sharedUniforms.uHorizonColor.value.lerp(seasonFogColor, sp.skyDesat * blendAmt * 0.78);
+    sharedUniforms.uBottomColor.value.lerp(seasonFogColor, sp.skyDesat * blendAmt * 0.55);
+  }
+  scene.fog.density = 0.0042 * THREE.MathUtils.lerp(1.0, sp.fogMul, Math.min(1, blendAmt));
+  sunLight.intensity = sunLight.intensity * THREE.MathUtils.lerp(1.0, sp.sunMul, Math.min(1, blendAmt)) + lightningFlash * 4.2;
+  if (lightningFlash > 0.05) {
+    scene.fog.color.lerp(cFlashFog, lightningFlash * 0.32);
+    sharedUniforms.uHorizonColor.value.lerp(cFlashHorizon, lightningFlash * 0.25);
+  }
+  renderer.shadowMap.needsUpdate = true;
+}
+
+applyTimeOfDay(timeOfDay);
+
+// =========================================================
+// HUD Controls & Toast Notifications
+// =========================================================
+const btnPlay = document.querySelector('#btn-play');
+const btnTour = document.querySelector('#btn-tour');
+const btnPanel = document.querySelector('#btn-panel');
+const btnRecord = document.querySelector('#btn-record');
+const controlPanel = document.querySelector('#control-panel');
+const timeSlider = document.querySelector('#time-slider');
+const windSlider = document.querySelector('#wind-slider');
+const windReadout = document.querySelector('#wind-readout');
+const driftToggle = document.querySelector('#drift-toggle');
+const statusToast = document.querySelector('#status-toast');
+let toastTimer = null;
+
+function showToast(msg) {
+  statusToast.textContent = msg;
+  statusToast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => statusToast.classList.remove('show'), 2400);
+}
+
+function setTour(on) {
+  tourActive = on;
+  btnTour.classList.toggle('active', on);
+  btnTour.textContent = on ? 'Cinema Tour' : 'Free Orbit';
+  if (on) {
+    activeShotTransition = null;
+  } else {
+    clearOrbitMomentum();
+  }
+}
+
+function jumpToShot(name) {
+  const shot = SHOTS[name];
+  if (!shot) return;
+  if (walkMode) setWalkMode(false);
+  tourActive = false;
+  btnTour.classList.remove('active');
+  btnTour.textContent = 'Free Orbit';
+  controls.enabled = false;
+  activeShotTransition = {
+    startPos: camera.position.clone(),
+    endPos: new THREE.Vector3(...shot.pos),
+    startTarget: controls.target.clone(),
+    endTarget: new THREE.Vector3(...shot.target),
+    t: 0,
+    dur: 1.05,
+  };
+  document.querySelectorAll('#shot-buttons .chip').forEach((el) => {
+    el.classList.toggle('active', el.dataset.shot === name);
+  });
+}
+
+btnPlay.addEventListener('click', () => {
+  isPlaying = !isPlaying;
+  btnPlay.classList.toggle('active', isPlaying);
+  btnPlay.textContent = isPlaying ? 'Pause' : 'Play';
+  showToast(isPlaying ? 'Animation resumed' : 'Animation paused');
+});
+
+btnTour.addEventListener('click', () => {
+  setTour(!tourActive);
+  showToast(tourActive ? 'Cinematic camera tour active' : 'Free movement enabled — drag or WASD');
+});
+
+btnPanel.addEventListener('click', () => {
+  controlPanel.classList.toggle('collapsed');
+});
+
+document.querySelectorAll('#shot-buttons .chip').forEach((btn) => {
+  btn.addEventListener('click', () => jumpToShot(btn.dataset.shot));
+});
+
+timeSlider.addEventListener('input', (e) => {
+  timeOfDay = parseFloat(e.target.value);
+  applyTimeOfDay(timeOfDay);
+  document.querySelectorAll('#time-presets .chip').forEach((el) => el.classList.remove('active'));
+});
+
+document.querySelectorAll('#time-presets .chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    timeOfDay = parseFloat(btn.dataset.time);
+    timeSlider.value = String(timeOfDay);
+    applyTimeOfDay(timeOfDay);
+    document.querySelectorAll('#time-presets .chip').forEach((el) => el.classList.toggle('active', el === btn));
+  });
+});
+
+windSlider.addEventListener('input', (e) => {
+  baseWindStrength = parseFloat(e.target.value);
+  windStrength = baseWindStrength + SEASONS[activeSeason].windBoost;
+  sharedUniforms.uWind.value = windStrength;
+  windReadout.textContent = `${windStrength.toFixed(1)}x`;
+});
+
+const seasonReadout = document.querySelector('#season-readout');
+function setSeason(name, instant = false) {
+  if (!SEASONS[name]) return;
+  activeSeason = name;
+  seasonCycleTimer = 0;
+  if (seasonReadout) seasonReadout.textContent = SEASONS[name].label;
+  document.querySelectorAll('#season-buttons .chip').forEach((el) => {
+    el.classList.toggle('active', el.dataset.season === name);
+  });
+  if (instant) {
+    const p = SEASONS[name];
+    weatherState.rain = p.rain;
+    weatherState.snow = p.snow;
+    weatherState.storm = p.storm;
+    weatherState.dryness = p.dryness;
+    weatherState.snowAccum = name === 'winter' ? 0.92 : 0.0;
+    sharedUniforms.uRain.value = weatherState.rain;
+    sharedUniforms.uSnowAccum.value = weatherState.snowAccum;
+    sharedUniforms.uStorm.value = weatherState.storm;
+    sharedUniforms.uDryness.value = weatherState.dryness;
+    windStrength = baseWindStrength + p.windBoost;
+    sharedUniforms.uWind.value = windStrength;
+    if (windReadout) windReadout.textContent = `${windStrength.toFixed(1)}x`;
+    applyTimeOfDay(timeOfDay);
+  }
+  showToast(`Season: ${SEASONS[name].label}`);
+}
+
+document.querySelectorAll('#season-buttons .chip').forEach((btn) => {
+  btn.addEventListener('click', () => setSeason(btn.dataset.season, false));
+});
+document.querySelector('#season-auto')?.addEventListener('change', (e) => {
+  autoCycleSeasons = e.target.checked;
+  seasonCycleTimer = 0;
+  showToast(autoCycleSeasons ? 'Auto season cycle enabled' : 'Auto season cycle paused');
+});
+
+driftToggle.addEventListener('change', (e) => {
+  driftEnabled = e.target.checked;
+});
+
+// Physics action HUD controls
+document.querySelector('#btn-crate')?.addEventListener('click', () => {
+  if (!physicsWorld) return showToast('Physics still initializing…');
+  physicsWorld.dropRandom('crate');
+  elements.syncDynamicBodies(physicsWorld.bodies);
+  showToast('Dropped wooden crate');
+});
+document.querySelector('#btn-orb')?.addEventListener('click', () => {
+  if (!physicsWorld) return showToast('Physics still initializing…');
+  physicsWorld.dropRandom('orb');
+  elements.syncDynamicBodies(physicsWorld.bodies);
+  showToast('Dropped glowing solstice orb');
+});
+const btnAudio = document.querySelector('#btn-audio');
+const audioReadout = document.querySelector('#audio-readout');
+function toggleAudio(forceState) {
+  const next = typeof forceState === 'boolean' ? forceState : !audio.isEnabled();
+  audio.setEnabled(next);
+  btnAudio?.classList.toggle('active', next);
+  if (btnAudio) btnAudio.textContent = next ? 'Sound On' : 'Sound Off';
+  if (audioReadout) audioReadout.textContent = next ? 'HRTF Active' : 'Muted';
+  showToast(next ? '3D HRTF Spatial Audio & BGM enabled (best on headphones)' : 'Audio muted');
+}
+btnAudio?.addEventListener('click', () => toggleAudio());
+for (const bus of ['master', 'music', 'ambience', 'sfx']) {
+  document.querySelector(`#vol-${bus}`)?.addEventListener('input', (e) => {
+    audio.setBusVolume(bus, parseFloat(e.target.value));
+  });
+}
+
+document.querySelector('#btn-gust')?.addEventListener('click', () => {
+  if (!physicsWorld) return showToast('Physics still initializing…');
+  physicsWorld.applyWindGust();
+  elements.triggerWindPluck(32);
+  audio.playWindGust();
+  showToast('Wind gust! Petals plucked & carried downwind');
+});
+document.querySelector('#btn-ignite')?.addEventListener('click', () => {
+  const hit = elements.igniteNearest();
+  showToast(hit ? `Ignited ${hit}! Fire spreads downwind` : 'No dry flammable props left');
+});
+document.querySelector('#btn-splash')?.addEventListener('click', () => {
+  const res = elements.splashWater();
+  showToast(
+    res.sprouted > 0
+      ? `Rain awakened ${res.sprouted} stump(s) & washed ash clean!`
+      : res.extinguished > 0
+        ? `Doused ${res.extinguished} fire(s) in steam & watered trees`
+        : 'Watered biome (regrowth & soil healing boosted)'
+  );
+});
+document.querySelector('#btn-elem-reset')?.addEventListener('click', () => {
+  elements.resetAll();
+  showToast('Restored burned wood & dried props');
+});
+document.querySelector('#btn-reset-props')?.addEventListener('click', () => {
+  if (!physicsWorld) return;
+  physicsWorld.resetProps();
+  showToast('Physics props reset');
+});
+document.querySelector('#lowg-toggle')?.addEventListener('change', (e) => {
+  if (!physicsWorld) return;
+  physicsWorld.setLowGravity(e.target.checked);
+  showToast(e.target.checked ? 'Low-G sky float enabled' : 'Normal gravity restored');
+});
+
+const btnWalk = document.querySelector('#btn-walk');
+
+function setWalkMode(on) {
+  if (on && !physicsWorld) {
+    showToast('Physics still loading…');
+    return;
+  }
+  walkMode = on;
+  btnWalk?.classList.toggle('active', on);
+  if (on) {
+    setTour(false);
+    activeShotTransition = null;
+    controls.enabled = false;
+    // Sync walk look angle seamlessly from current camera forward direction
+    const fwd = new THREE.Vector3();
+    camera.getWorldDirection(fwd);
+    walkYaw = Math.atan2(-fwd.x, -fwd.z);
+    walkPitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(fwd.y, -0.95, 0.95)), -1.0, 1.0);
+    physicsWorld.player.pos.copy(physicsWorld.player.spawn);
+    physicsWorld.player.velY = 0;
+    showToast('Walk Mode: WASD move · Drag look · Space jump · V exit');
+  } else {
+    // Sync OrbitControls target forward from current view so exiting Walk Mode never jumps
+    const fwd = new THREE.Vector3();
+    camera.getWorldDirection(fwd);
+    controls.target.copy(camera.position).addScaledVector(fwd, 12.0);
+    controls.enabled = true;
+    clearOrbitMomentum();
+    showToast('Orbit / Free-Fly Mode');
+  }
+}
+
+btnWalk?.addEventListener('click', () => setWalkMode(!walkMode));
+
+// Mouse-drag look support when in Walk Mode
+let walkDragging = false;
+let walkLastX = 0, walkLastY = 0;
+canvas.addEventListener('pointerdown', (e) => {
+  downXY = [e.clientX, e.clientY];
+  if (walkMode) {
+    walkDragging = true;
+    walkLastX = e.clientX;
+    walkLastY = e.clientY;
+  }
+});
+window.addEventListener('pointermove', (e) => {
+  if (!walkMode || !walkDragging) return;
+  walkYaw -= (e.clientX - walkLastX) * 0.0045;
+  walkPitch = THREE.MathUtils.clamp(walkPitch - (e.clientY - walkLastY) * 0.004, -1.1, 1.1);
+  walkLastX = e.clientX;
+  walkLastY = e.clientY;
+});
+window.addEventListener('pointerup', () => { walkDragging = false; });
+
+// Click any dynamic crate, barrel, orb, or boulder to toss it physically!
+const raycaster = new THREE.Raycaster();
+const pointerNDC = new THREE.Vector2();
+let downXY = null;
+canvas.addEventListener('pointerup', (e) => {
+  if (!physicsWorld || !downXY) return;
+  const dist = Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]);
+  if (dist > 6) return; // ignore orbit drags
+  const rect = canvas.getBoundingClientRect();
+  pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointerNDC, camera);
+  if (physicsWorld.tryImpulseAtRaycast(raycaster)) {
+    showToast('Tossed prop!');
+  }
+});
+
+// Disengage Cinema Tour automatically when user drags or scrolls
+controls.addEventListener('start', () => {
+  if (tourActive) {
+    setTour(false);
+    showToast('Free movement enabled');
+  }
+  activeShotTransition = null;
+});
+
+// =========================================================
+// Built-In WebM Video Recording (canvas.captureStream + MediaRecorder)
+// =========================================================
+let mediaRecorder = null;
+let recordedChunks = [];
+
+btnRecord.addEventListener('click', () => {
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    mediaRecorder.stop();
+    return;
+  }
+  if (!canvas.captureStream || typeof MediaRecorder === 'undefined') {
+    showToast('Video recording is not supported in this browser');
+    return;
+  }
+  const stream = canvas.captureStream(60);
+  const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((m) =>
+    MediaRecorder.isTypeSupported(m)
+  );
+  recordedChunks = [];
+  mediaRecorder = new MediaRecorder(stream, {
+    mimeType: mime || undefined,
+    videoBitsPerSecond: 10_000_000,
+  });
+  mediaRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+  };
+  mediaRecorder.onstop = () => {
+    const blob = new Blob(recordedChunks, { type: mime || 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `solstice-terrace-${Date.now()}.webm`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    btnRecord.classList.remove('recording');
+    btnRecord.textContent = 'Record Video';
+    showToast('Saved WebM video download');
+  };
+  mediaRecorder.start();
+  btnRecord.classList.add('recording');
+  btnRecord.textContent = 'Stop Rec';
+  showToast('Recording video… click again to save');
+});
+
+// Keyboard shortcuts for smooth flying & director control
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT') return;
+  const k = e.key.toLowerCase();
+  keysPressed.add(k);
+  if (k === ' ') {
+    if (!walkMode) {
+      e.preventDefault();
+      btnPlay.click();
+    } else {
+      e.preventDefault();
+    }
+  } else if (k === 'm') {
+    toggleAudio();
+  } else if (k === 'v') {
+    setWalkMode(!walkMode);
+  } else if (k === 'c') {
+    btnTour.click();
+  } else if (k === 'r') {
+    jumpToShot('hero');
+  } else if (k === 'h') {
+    document.body.classList.toggle('hud-hidden');
+  } else if (k === '1') jumpToShot('hero');
+  else if (k === '2') jumpToShot('falls');
+  else if (k === '3') jumpToShot('pavilion');
+  else if (k === '4') jumpToShot('bridge');
+  else if (k === '5') jumpToShot('orchard');
+  else if (k === '6') jumpToShot('outpost');
+  else if (k === '7') jumpToShot('skiff');
+  else if (k === '8') jumpToShot('under');
+  else if (k === '9') jumpToShot('canopy');
+  else if (k === 'b' && physicsWorld) { physicsWorld.dropRandom('crate'); elements.syncDynamicBodies(physicsWorld.bodies); }
+  else if (k === 'o' && physicsWorld) { physicsWorld.dropRandom('orb'); elements.syncDynamicBodies(physicsWorld.bodies); }
+  else if (k === 'g' && physicsWorld) { physicsWorld.applyWindGust(); elements.triggerWindPluck(32); audio.playWindGust(); showToast('Wind gust!'); }
+  else if (k === 'f') { const h = elements.igniteNearest(); showToast(h ? `Ignited ${h}!` : 'Nothing dry to ignite'); }
+  else if (k === 'u') { const r = elements.splashWater(); showToast(r.sprouted > 0 ? `Sprouted ${r.sprouted} tree(s)!` : r.extinguished > 0 ? `Doused ${r.extinguished} fire(s)` : 'Watered biome'); }
+  else if (k === 'p' && physicsWorld) { physicsWorld.resetProps(); showToast('Props reset'); }
+  else if (k === '=' || k === '+') zoomByFactor(0.84);
+  else if (k === '-' || k === '_') zoomByFactor(1.19);
+});
+window.addEventListener('keyup', (e) => keysPressed.delete(e.key.toLowerCase()));
+
+function applyFreeFly(dt) {
+  const moveKeys = ['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'];
+  if (!moveKeys.some((k) => keysPressed.has(k))) return;
+
+  if (tourActive) setTour(false);
+  activeShotTransition = null;
+
+  const speed = (keysPressed.has('shift') ? 22 : 10) * dt;
+  const fwd = new THREE.Vector3();
+  camera.getWorldDirection(fwd);
+  const right = new THREE.Vector3().crossVectors(fwd, camera.up).normalize();
+  const move = new THREE.Vector3();
+
+  if (keysPressed.has('w') || keysPressed.has('arrowup')) move.addScaledVector(fwd, speed);
+  if (keysPressed.has('s') || keysPressed.has('arrowdown')) move.addScaledVector(fwd, -speed);
+  if (keysPressed.has('d') || keysPressed.has('arrowright')) move.addScaledVector(right, speed);
+  if (keysPressed.has('a') || keysPressed.has('arrowleft')) move.addScaledVector(right, -speed);
+  if (keysPressed.has('e')) move.y += speed;
+  if (keysPressed.has('q')) move.y -= speed;
+
+  // Sliding collision check in island-local space so free-fly never enters rock, walls, or terrain
+  if (physicsWorld) {
+    islandRoot.updateMatrixWorld();
+    const curLocal = islandRoot.worldToLocal(orbitDesiredPos.clone());
+    const nextLocal = islandRoot.worldToLocal(orbitDesiredPos.clone().add(move));
+    const safeDeltaLocal = physicsWorld.resolveFreeFlyMoveLocal(curLocal, nextLocal.sub(curLocal), 0.72);
+    const safeNextWorld = islandRoot.localToWorld(curLocal.clone().add(safeDeltaLocal));
+    const appliedMove = safeNextWorld.sub(orbitDesiredPos);
+    orbitDesiredPos.add(appliedMove);
+    camera.position.copy(orbitDesiredPos);
+    controls.target.add(appliedMove);
+  } else {
+    orbitDesiredPos.add(move);
+    camera.position.copy(orbitDesiredPos);
+    controls.target.add(move);
+  }
+}
+
+// =========================================================
+// Main Render Loop (using THREE.Timer — modern r186 API)
+// =========================================================
+let lastTimeMs = null;
+let elapsed = 0;
+let stepDistAccum = 0;
+let lastFootPos = new THREE.Vector3();
+let wasOnGround = true;
+const _audioFwd = new THREE.Vector3();
+const _audioUp = new THREE.Vector3(0, 1, 0);
+const _localWindmill = new THREE.Vector3(-8.6, 7.2, -6.8);
+const _localNorthFalls = new THREE.Vector3(islandOffsets.north.x, islandOffsets.north.y - 0.5, islandOffsets.north.z + 10.6);
+const _localTarn = new THREE.Vector3(-0.8, 1.7, 0.0);
+const _localBell = new THREE.Vector3(islandOffsets.north.x, islandOffsets.north.y + 4.5, islandOffsets.north.z - 0.25);
+const _localShrine = new THREE.Vector3(islandOffsets.east.x, islandOffsets.east.y + 3.8, islandOffsets.east.z);
+const _camOriginL = new THREE.Vector3();
+const _camDesiredL = new THREE.Vector3();
+const _camSafeW = new THREE.Vector3();
+const _wMainFalls = new THREE.Vector3();
+const _wNorthFalls = new THREE.Vector3();
+const _wTarn = new THREE.Vector3();
+const _wCampfire = new THREE.Vector3();
+const _wWindmill = new THREE.Vector3();
+const _wBell = new THREE.Vector3();
+const _wShrine = new THREE.Vector3();
+const _audioPositions = {
+  mainFalls: _wMainFalls,
+  northFalls: _wNorthFalls,
+  tarn: _wTarn,
+  campfire: _wCampfire,
+  windmill: _wWindmill,
+  bell: _wBell,
+  shrine: _wShrine,
+};
+const _birdWorldPool = [];
+const perfReadoutEl = document.querySelector('#perf-readout');
+let shadowTimer = 0;
+let perfAccum = 0;
+let perfFrames = 0;
+let perfCooldown = 1.2;
+
+// Expose tiny debug handle for deterministic Playwright verification
+window.__ISLAND_DEBUG__ = {
+  setShot(name) {
+    const s = SHOTS[name];
+    if (!s) return;
+    tourActive = false;
+    btnTour.classList.remove('active');
+    btnTour.textContent = 'Free Orbit';
+    activeShotTransition = null;
+    controls.enabled = true;
+    camera.position.set(...s.pos);
+    controls.target.set(...s.target);
+    clearOrbitMomentum();
+  },
+  setCamera(pos, target) {
+    tourActive = false;
+    btnTour.classList.remove('active');
+    btnTour.textContent = 'Free Orbit';
+    activeShotTransition = null;
+    controls.enabled = true;
+    camera.position.set(...pos);
+    controls.target.set(...target);
+    clearOrbitMomentum();
+  },
+  getCamera() {
+    return {
+      pos: [camera.position.x, camera.position.y, camera.position.z],
+      orbit: [orbitDesiredPos.x, orbitDesiredPos.y, orbitDesiredPos.z],
+      target: [controls.target.x, controls.target.y, controls.target.z],
+      tourActive,
+      transition: Boolean(activeShotTransition),
+    };
+  },
+  setTime(val) {
+    timeOfDay = val;
+    timeSlider.value = String(val);
+    applyTimeOfDay(val);
+  },
+  setHudHidden(flag) {
+    document.body.classList.toggle('hud-hidden', flag);
+  },
+  togglePanel(collapsed) {
+    controlPanel.classList.toggle('collapsed', collapsed);
+  },
+  setSeason(name, instantSnow = true) {
+    setSeason(name, instantSnow);
+  },
+  getState() {
+    return { activeSeason, ...weatherState, bodies: physicsWorld?.bodies?.length ?? 0 };
+  },
+  auditGrounding() {
+    return physicsWorld ? physicsWorld.enforceRulesOfNature(groundableProps) : null;
+  },
+  ignite(preferKind) {
+    return elements.igniteNearest(preferKind);
+  },
+  finishBurn() {
+    return elements.finishBurn();
+  },
+  setRegrowStage(p) {
+    return elements.setRegrowStage(p);
+  },
+  splashWater() {
+    return elements.splashWater();
+  },
+  pluckPetals() {
+    elements.triggerWindPluck(42);
+  },
+  getElemStats() {
+    return elements.getStats();
+  },
+  getAnimals() {
+    return wildlife.animals.map((a) => ({
+      name: a.name,
+      species: a.species,
+      state: a.state,
+      clip: a.activeClip ?? null,
+      pos: [Math.round(a.pos.x * 10) / 10, Math.round(a.pos.y * 10) / 10, Math.round(a.pos.z * 10) / 10],
+    }));
+  },
+};
+
+function onResize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  bloomPass.setSize(Math.max(2, Math.floor(w * 0.5)), Math.max(2, Math.floor(h * 0.5)));
+}
+window.addEventListener('resize', onResize);
+
+let firstFrame = true;
+renderer.setAnimationLoop((now) => {
+  if (lastTimeMs === null) lastTimeMs = now;
+  const deltaSec = (now - lastTimeMs) * 0.001;
+  lastTimeMs = now;
+  const rawDt = Number.isFinite(deltaSec) ? Math.min(Math.max(deltaSec, 0), 0.05) : 0.016;
+  const dt = isPlaying ? rawDt : 0;
+  elapsed += dt;
+
+  sharedUniforms.uTime.value = elapsed;
+
+  // Smoothly blend active season weather + gradual snow buildup/melt + typhoon lightning
+  if (autoCycleSeasons && isPlaying) {
+    seasonCycleTimer += dt;
+    if (seasonCycleTimer > 22.0) {
+      const idx = (SEASON_ORDER.indexOf(activeSeason) + 1) % SEASON_ORDER.length;
+      setSeason(SEASON_ORDER[idx], false);
+    }
+  }
+  const targetSeason = SEASONS[activeSeason];
+  const wLerp = 1 - Math.exp(-rawDt * 0.9);
+  weatherState.rain = THREE.MathUtils.lerp(weatherState.rain, targetSeason.rain, wLerp);
+  weatherState.snow = THREE.MathUtils.lerp(weatherState.snow, targetSeason.snow, wLerp);
+  weatherState.storm = THREE.MathUtils.lerp(weatherState.storm, targetSeason.storm, wLerp);
+  weatherState.dryness = THREE.MathUtils.lerp(weatherState.dryness, targetSeason.dryness, wLerp);
+  // Realistic gradual snow accumulation on roofs/bridges/trees/ground (melts slowly in other seasons)
+  if (weatherState.snow > 0.2) {
+    weatherState.snowAccum = Math.min(1.0, weatherState.snowAccum + rawDt * 0.14);
+  } else {
+    weatherState.snowAccum = Math.max(0.0, weatherState.snowAccum - rawDt * 0.18);
+  }
+  sharedUniforms.uRain.value = weatherState.rain;
+  sharedUniforms.uSnowAccum.value = weatherState.snowAccum;
+  sharedUniforms.uStorm.value = weatherState.storm;
+  sharedUniforms.uDryness.value = weatherState.dryness;
+
+  // Dynamic wind boost from season (Monsoon/Winter/Typhoon)
+  windStrength = THREE.MathUtils.lerp(windStrength, baseWindStrength + targetSeason.windBoost, 1 - Math.exp(-rawDt * 1.1));
+  sharedUniforms.uWind.value = windStrength;
+
+  // Periodic soft lightning flash during Typhoon
+  if (weatherState.storm > 0.45 && isPlaying) {
+    lightningCooldown -= rawDt;
+    if (lightningCooldown <= 0) {
+      lightningFlash = 0.85 + Math.random() * 0.35;
+      lightningCooldown = 4.2 + Math.random() * 5.8;
+      if (audio.isEnabled()) audio.playThunder(0.7 + Math.random() * 0.3);
+    }
+  }
+  lightningFlash = Math.max(0, lightningFlash - rawDt * 3.4);
+  // Dirty-checked atmosphere update (zero wasted recompute or DOM writes!)
+  const atmoSig = `${activeSeason}|${Math.round(timeOfDay * 500)}|${Math.round(weatherState.rain * 100)}|${Math.round(weatherState.snow * 100)}|${Math.round(weatherState.storm * 100)}|${Math.round(weatherState.dryness * 100)}|${Math.round(lightningFlash * 50)}`;
+  if (atmoSig !== lastAtmoSig) {
+    lastAtmoSig = atmoSig;
+    applyTimeOfDay(timeOfDay);
+  }
+
+  // Refresh shadow map at ~20 Hz instead of every frame (huge GPU scaling win!)
+  shadowTimer += rawDt;
+  if (shadowTimer >= 0.05) {
+    shadowTimer = 0;
+    renderer.shadowMap.needsUpdate = true;
+  }
+
+  // Lightweight rolling auto-DPR governor keeps camera motion buttery smooth as the scene grows
+  perfAccum += rawDt;
+  perfFrames++;
+  if (perfAccum >= 0.65) {
+    const fps = perfFrames / perfAccum;
+    const avgMs = (perfAccum / perfFrames) * 1000;
+    perfCooldown -= perfAccum;
+    if (perfCooldown <= 0) {
+      let nextDPR = currentDPR;
+      if (avgMs > 23.0 && currentDPR > 0.78) nextDPR = Math.max(0.75, currentDPR - 0.15);
+      else if (avgMs < 13.5 && currentDPR < maxNativeDPR) nextDPR = Math.min(maxNativeDPR, currentDPR + 0.1);
+      if (Math.abs(nextDPR - currentDPR) >= 0.05) {
+        currentDPR = nextDPR;
+        renderer.setPixelRatio(currentDPR);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        composer.setSize(window.innerWidth, window.innerHeight);
+        perfCooldown = 1.5;
+      }
+    }
+    if (perfReadoutEl) perfReadoutEl.textContent = `${Math.round(fps)} fps · DPR ${currentDPR.toFixed(2)}`;
+    if (elemReadoutEl) {
+      const es = elements.getStats();
+      elemReadoutEl.textContent = es.burning > 0
+        ? `${es.burning} burning`
+        : es.stumps > 0
+          ? `${es.stumps} stump · ${es.ash} ash`
+          : es.regrowing > 0
+            ? `${es.regrowing} regrowing`
+            : es.ash > 0
+              ? `${es.ash} ash mound`
+              : es.wet > 0
+                ? `${es.wet} wet · g${es.avgGrowth.toFixed(2)}`
+                : `Thriving · g${es.avgGrowth.toFixed(2)}`;
+    }
+    perfAccum = 0;
+    perfFrames = 0;
+  }
+
+  // Gentle floating island hover oscillation + subtle roll
+  if (driftEnabled) {
+    islandRoot.position.y = Math.sin(elapsed * 0.55) * 0.38;
+    islandRoot.rotation.z = Math.sin(elapsed * 0.27) * 0.008;
+  }
+
+  // Independent bobbing of satellite rock shards
+  for (const shard of floatingShards) {
+    const u = shard.userData;
+    shard.position.y = u.baseY + Math.sin(elapsed * u.speed + u.phase) * u.amp;
+  }
+
+  // Gentle ivy vine sway
+  for (const vine of vineGroup.children) {
+    const u = vine.userData;
+    vine.rotation.z = Math.sin(elapsed * 1.15 + u.phase) * u.amp * (0.4 + windStrength * 0.7);
+  }
+
+  // Windmill sail rotation + floating shrine crystal bob + halo spin + swinging wind-bell + bobbing sky-skiff + campfire flicker
+  arch.windmillBlades.rotation.z -= dt * (0.45 + windStrength * 0.85);
+  const cBobY = 2.42 + Math.sin(elapsed * 1.8) * 0.14;
+  arch.beaconCrystal.rotation.y += dt * 0.9;
+  arch.beaconCrystal.position.y = cBobY;
+  if (arch.beaconHalo) {
+    arch.beaconHalo.position.y = cBobY;
+    arch.beaconHalo.rotation.z += dt * 0.55;
+    arch.beaconHalo.rotation.y = Math.sin(elapsed * 0.45) * 0.35;
+  }
+  if (arch.bellPivot) {
+    arch.bellPivot.rotation.z = Math.sin(elapsed * 1.75) * 0.14 * (0.35 + windStrength * 0.75);
+  }
+  if (arch.skySkiff) {
+    arch.skySkiff.position.y = (arch.skySkiffBaseY ?? 2.8) + Math.sin(elapsed * 0.92) * 0.24;
+    arch.skySkiff.rotation.z = Math.sin(elapsed * 0.65) * 0.045;
+  }
+  if (arch.campfireLight) {
+    arch.campfireLight.intensity = 2.4 + Math.sin(elapsed * 13.0) * 0.45 + Math.sin(elapsed * 21.0) * 0.22;
+  }
+
+  // Step Rapier3D rigid-body physics in island-local space + seasonal friction/wind drag
+  if (physicsWorld) {
+    physicsWorld.applyWeatherPhysics(dt, weatherState, elapsed);
+    physicsWorld.step(dt);
+  }
+
+  // Atmospheric particles, mist, birds, smoke, fish, butterflies, weather, splash rings, sunbeams
+  fx.update(dt, elapsed, windStrength, sharedUniforms.uSunDir.value, sharedUniforms.uNightFactor.value, weatherState);
+
+  // Elemental Physics & Chemistry simulation (Fire · Water · Air · Stone · Flora at 12 Hz)
+  elements.update(dt, elapsed, windStrength, weatherState);
+
+  // Autonomous Textured Rigged Wildlife (Foxes, Kitsune, Highland Horses, Tarn Ducks)
+  wildlife.update(dt, elapsed, windStrength, weatherState);
+
+  // Update world matrix of hover-drifting islandRoot before all physics/camera transforms
+  islandRoot.updateMatrixWorld();
+
+  if (walkMode && physicsWorld) {
+    const fwd = new THREE.Vector3(-Math.sin(walkYaw), 0, -Math.cos(walkYaw));
+    const right = new THREE.Vector3(Math.cos(walkYaw), 0, -Math.sin(walkYaw));
+    const localEye = physicsWorld.stepPlayer(
+      rawDt,
+      fwd,
+      right,
+      {
+        fwd: keysPressed.has('w') || keysPressed.has('arrowup'),
+        back: keysPressed.has('s') || keysPressed.has('arrowdown'),
+        right: keysPressed.has('d') || keysPressed.has('arrowright'),
+        left: keysPressed.has('a') || keysPressed.has('arrowleft'),
+        jump: keysPressed.has(' '),
+        sprint: keysPressed.has('shift'),
+      }
+    );
+    // Transform local eye position cleanly into world space so player rides the hovering island seamlessly!
+    camera.position.copy(islandRoot.localToWorld(localEye.clone()));
+    const lookDir = new THREE.Vector3(
+      -Math.sin(walkYaw) * Math.cos(walkPitch),
+      Math.sin(walkPitch),
+      -Math.cos(walkYaw) * Math.cos(walkPitch)
+    );
+    // Surface-aware Walk Mode footsteps & jump landing thud
+    const movedStep = Math.hypot(localEye.x - lastFootPos.x, localEye.z - lastFootPos.z);
+    lastFootPos.copy(localEye);
+    if (physicsWorld.player.onGround && movedStep > 0.01 && movedStep < 2.0) {
+      stepDistAccum += movedStep;
+      if (stepDistAccum >= 1.55) {
+        stepDistAccum = 0;
+        const surf = samplePathMask(localEye.x, localEye.z) > 0.3 ? 'stone' : (Math.abs(localEye.x) > 11.5 ? 'wood' : 'grass');
+        audio.playFootstep(surf, 0.8);
+      }
+    }
+    if (!wasOnGround && physicsWorld.player.onGround) {
+      audio.playFootstep('stone', 1.15);
+    }
+    wasOnGround = physicsWorld.player.onGround;
+
+    camera.lookAt(camera.position.clone().add(lookDir));
+  } else {
+    // Strictly exclusive camera mode ownership — ZERO fighting between Tour, Transitions, OrbitControls & Spring-Arm!
+    if (activeShotTransition) {
+      activeShotTransition.t += rawDt / activeShotTransition.dur;
+      const ease = 1 - Math.pow(1 - Math.min(activeShotTransition.t, 1), 3);
+      camera.position.lerpVectors(activeShotTransition.startPos, activeShotTransition.endPos, ease);
+      controls.target.lerpVectors(activeShotTransition.startTarget, activeShotTransition.endTarget, ease);
+      camera.lookAt(controls.target);
+      orbitDesiredPos.copy(camera.position);
+      physicsWorld?.resetCameraSpring();
+      if (activeShotTransition.t >= 1) {
+        camera.position.copy(activeShotTransition.endPos);
+        controls.target.copy(activeShotTransition.endTarget);
+        activeShotTransition = null;
+        controls.enabled = true;
+        clearOrbitMomentum();
+      }
+    } else if (tourActive && isPlaying) {
+      tourProgress = ((tourProgress + dt * 0.024) % 1 + 1) % 1;
+      const u = Number.isFinite(tourProgress) ? Math.min(0.9999, Math.max(0, tourProgress)) : 0;
+      const desiredPos = tourPosCurve.getPointAt(u);
+      const desiredTarget = tourTargetCurve.getPointAt(u);
+      camera.position.lerp(desiredPos, 1 - Math.exp(-rawDt * 3.0));
+      controls.target.lerp(desiredTarget, 1 - Math.exp(-rawDt * 3.0));
+      camera.lookAt(controls.target);
+      orbitDesiredPos.copy(camera.position);
+      physicsWorld?.resetCameraSpring();
+    } else {
+      // Free-fly WASD (keeps orbitDesiredPos & controls.target in sync!)
+      applyFreeFly(rawDt);
+
+      // 1. Restore OrbitControls' OWN unclipped position BEFORE updating damping
+      //    so OrbitControls NEVER sees the temporary anti-clipping pull-in!
+      camera.position.copy(orbitDesiredPos);
+      controls.update();
+      // 2. Save clean damped orbit position
+      orbitDesiredPos.copy(camera.position);
+
+      // 3. Apply read-only spring-arm anti-clipping to the rendered camera position
+      if (physicsWorld && !window.__SKIP_CAM_SPRING__) {
+        _camOriginL.copy(controls.target);
+        islandRoot.worldToLocal(_camOriginL);
+        _camDesiredL.copy(orbitDesiredPos);
+        islandRoot.worldToLocal(_camDesiredL);
+        const safeLocal = physicsWorld.constrainCameraLocal(_camOriginL, _camDesiredL, rawDt, 0.72);
+        _camSafeW.copy(safeLocal);
+        islandRoot.localToWorld(_camSafeW);
+        camera.position.copy(_camSafeW);
+      }
+    }
+  }
+  // Update 3D HRTF Spatial Audio & Adaptive Time-of-Day BGM (zero per-frame heap allocations!)
+  if (audio.isEnabled()) {
+    camera.getWorldDirection(_audioFwd);
+    const bCount = fx.birds.length;
+    while (_birdWorldPool.length < bCount) _birdWorldPool.push(new THREE.Vector3());
+    _birdWorldPool.length = bCount;
+    for (let i = 0; i < bCount; i++) {
+      fx.birds[i].getWorldPosition(_birdWorldPool[i]);
+      _birdWorldPool[i].isParrot = fx.birds[i].userData.isParrot;
+    }
+    _wMainFalls.copy(fx.mainFallsLocalPos); islandRoot.localToWorld(_wMainFalls);
+    _wNorthFalls.copy(_localNorthFalls); islandRoot.localToWorld(_wNorthFalls);
+    _wTarn.copy(_localTarn); islandRoot.localToWorld(_wTarn);
+    _wCampfire.copy(arch.campfireWorldPos); islandRoot.localToWorld(_wCampfire);
+    _wWindmill.copy(_localWindmill); islandRoot.localToWorld(_wWindmill);
+    _wBell.copy(_localBell); islandRoot.localToWorld(_wBell);
+    _wShrine.copy(_localShrine); islandRoot.localToWorld(_wShrine);
+    audio.update({
+      dt: rawDt,
+      elapsed,
+      camera,
+      forwardVec: _audioFwd,
+      upVec: _audioUp,
+      wind: windStrength,
+      nightFactor: sharedUniforms.uNightFactor.value,
+      sailAngle: arch.windmillBlades.rotation.z,
+      bellAngle: arch.bellPivot?.rotation.z ?? 0,
+      positions: _audioPositions,
+      birdPositions: _birdWorldPool,
+      weather: weatherState,
+    });
+  }
+
+  composer.render();
+
+  if (firstFrame) {
+    firstFrame = false;
+    setTimeout(() => document.querySelector('#loader')?.classList.add('done'), 180);
+  }
+});

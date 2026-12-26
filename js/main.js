@@ -708,15 +708,20 @@ document.querySelector('#btn-orb')?.addEventListener('click', () => {
 });
 const btnAudio = document.querySelector('#btn-audio');
 const audioReadout = document.querySelector('#audio-readout');
-function toggleAudio(forceState) {
+function toggleAudio(forceState, silent = false) {
   const next = typeof forceState === 'boolean' ? forceState : !audio.isEnabled();
   audio.setEnabled(next);
   btnAudio?.classList.toggle('active', next);
   if (btnAudio) btnAudio.textContent = next ? 'Sound On' : 'Sound Off';
   if (audioReadout) audioReadout.textContent = next ? 'HRTF Active' : 'Muted';
-  showToast(next ? '3D HRTF Spatial Audio & BGM enabled (best on headphones)' : 'Audio muted');
+  if (!silent) showToast(next ? '3D HRTF Spatial Audio & BGM enabled (best on headphones)' : 'Audio muted');
 }
 btnAudio?.addEventListener('click', () => toggleAudio());
+// Enable spatial audio by default and unlock Web Audio cleanly on first user gesture
+toggleAudio(true, true);
+for (const ev of ['pointerdown', 'keydown', 'touchstart']) {
+  window.addEventListener(ev, () => audio.resumeIfNeeded(), { once: true, passive: true });
+}
 for (const bus of ['master', 'music', 'ambience', 'sfx']) {
   document.querySelector(`#vol-${bus}`)?.addEventListener('input', (e) => {
     audio.setBusVolume(bus, parseFloat(e.target.value));

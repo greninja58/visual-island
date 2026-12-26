@@ -1005,6 +1005,9 @@ export function createSpatialAudioEngine() {
   return {
     init,
     setEnabled,
+    resumeIfNeeded: () => {
+      if (enabled && ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+    },
     isEnabled: () => enabled,
     setBusVolume,
     playImpact,

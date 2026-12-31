@@ -846,13 +846,15 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
   });
   group.add(new THREE.Points(splashGeo, splashMat));
 
-  // 7. Volumetric sunbeam shafts streaming across the island crest
+  // 7. Volumetric sunbeam shafts streaming across the island crest, shrine & orchard (#13)
   const beamGroup = new THREE.Group();
   const beamMat = createSunbeamMaterial(sharedUniforms);
   const beamSpecs = [
-    { pos: [-1.5, 5.2, -0.5], rTop: 1.4, rBot: 4.8, h: 19 },
-    { pos: [4.2, 4.8, 1.5], rTop: 1.1, rBot: 3.9, h: 17 },
-    { pos: [-4.0, 5.6, 3.2], rTop: 0.9, rBot: 3.4, h: 16 },
+    { pos: [-1.5, 5.2, -0.5], rTop: 1.4, rBot: 4.8, h: 20 },
+    { pos: [4.2, 4.8, 1.5], rTop: 1.1, rBot: 4.0, h: 18 },
+    { pos: [-4.0, 5.6, 3.2], rTop: 0.95, rBot: 3.5, h: 17 },
+    { pos: [35.5, 5.4, 2.0], rTop: 1.15, rBot: 4.1, h: 18 }, // East Solstice Shrine shaft
+    { pos: [-29.0, 5.1, 1.2], rTop: 1.05, rBot: 3.7, h: 17 }, // West Orchard shaft
   ];
   for (const b of beamSpecs) {
     const cone = new THREE.Mesh(new THREE.CylinderGeometry(b.rTop, b.rBot, b.h, 16, 1, true), beamMat);
@@ -860,6 +862,31 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
     beamGroup.add(cone);
   }
   group.add(beamGroup);
+
+  // 7a. Warm golden drifting dust motes floating inside sunbeams (#13)
+  const BEAM_MOTE_COUNT = 96;
+  const beamMotePos = new Float32Array(BEAM_MOTE_COUNT * 3);
+  const beamMoteSeed = [];
+  for (let i = 0; i < BEAM_MOTE_COUNT; i++) {
+    const bx = i < 64 ? (rng() - 0.5) * 28 : i < 80 ? 35.5 + (rng() - 0.5) * 9 : -29.0 + (rng() - 0.5) * 9;
+    const by = 2.0 + rng() * 9.5;
+    const bz = (rng() - 0.5) * 20;
+    beamMoteSeed.push({ x: bx, y: by, z: bz, ph: rng() * Math.PI * 2, sp: 0.35 + rng() * 0.45 });
+    beamMotePos[i * 3] = bx; beamMotePos[i * 3 + 1] = by; beamMotePos[i * 3 + 2] = bz;
+  }
+  const beamMoteGeo = new THREE.BufferGeometry();
+  beamMoteGeo.setAttribute('position', new THREE.BufferAttribute(beamMotePos, 3));
+  const beamMoteMat = new THREE.PointsMaterial({
+    map: softTex,
+    size: 0.22,
+    color: 0xffdf9a,
+    transparent: true,
+    opacity: 0.55,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const beamMotePoints = new THREE.Points(beamMoteGeo, beamMoteMat);
+  group.add(beamMotePoints);
 
   // 7b. Lightweight Season Particle Pools: Rain, Snowflakes, Typhoon Dust & Flying Leaves
   const RAIN_COUNT = 520;
@@ -1149,10 +1176,23 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
     }
     splashGeo.attributes.position.needsUpdate = true;
 
-    // Align volumetric sunbeams gently toward sun vector (zero allocation!)
+    // Align volumetric sunbeams gently toward sun vector (zero allocation!) + drift dust motes (#13)
     _sunNorm.copy(sunDir).normalize();
     _beamQ.setFromUnitVectors(_upY, _sunNorm);
     beamGroup.quaternion.copy(_beamQ);
+    const beamVis = Math.max(0.0, 1.0 - sharedUniforms.uNightFactor.value * 0.92 - sharedUniforms.uRain.value * 0.65 - sharedUniforms.uStorm.value * 0.75);
+    beamGroup.visible = beamVis > 0.04;
+    beamMoteMat.opacity = beamVis * 0.52;
+    if (beamVis > 0.04) {
+      const mp = beamMoteGeo.attributes.position.array;
+      for (let i = 0; i < BEAM_MOTE_COUNT; i++) {
+        const s = beamMoteSeed[i];
+        mp[i * 3] = s.x + Math.sin(elapsed * s.sp + s.ph) * 0.85;
+        mp[i * 3 + 1] = s.y + Math.cos(elapsed * s.sp * 0.7 + s.ph) * 0.45;
+        mp[i * 3 + 2] = s.z + Math.sin(elapsed * s.sp * 0.5 + s.ph * 1.3) * 0.65;
+      }
+      beamMoteGeo.attributes.position.needsUpdate = true;
+    }
   }
 
   return { group, worldFXGroup, update, birds, mainFallsLocalPos: new THREE.Vector3(lipX, WATER_LEVEL - 4.0, lipZ + 0.8) };

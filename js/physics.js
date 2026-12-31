@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 // Full Rapier3D WASM physics engine in island-local space:
 //   - Static trimesh colliders for all 5 islands + walkable stepping stones
@@ -179,7 +180,16 @@ export async function createPhysicsWorld({
       // Plank seam groove
       ctx.fillStyle = '#3b2414';
       ctx.fillRect(0, p * ph, size, 3);
+      // #20 Subtle top chamfer highlight on each plank
+      ctx.fillStyle = 'rgba(255, 224, 184, 0.14)';
+      ctx.fillRect(0, p * ph + 3, size, 2);
     }
+    // #8 Nothing Is Clean: subtle bottom damp grime & weathering gradient
+    const gBot = ctx.createLinearGradient(0, size * 0.58, 0, size);
+    gBot.addColorStop(0, 'rgba(34, 24, 14, 0)');
+    gBot.addColorStop(1, 'rgba(26, 18, 10, 0.36)');
+    ctx.fillStyle = gBot;
+    ctx.fillRect(0, size * 0.58, size, size * 0.42);
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
     return tex;
@@ -195,18 +205,18 @@ export async function createPhysicsWorld({
 
   function makeCrateMesh(s) {
     const g = new THREE.Group();
-    // Recessed planked inner body
-    const core = new THREE.Mesh(new THREE.BoxGeometry(s * 0.9, s * 0.9, s * 0.9), cratePlankMat);
+    // #20 Round Every Edge: 2.5–3.5% beveled chamfers so every crate edge catches rim highlights!
+    const core = new THREE.Mesh(new RoundedBoxGeometry(s * 0.9, s * 0.9, s * 0.9, 2, s * 0.025), cratePlankMat);
     core.castShadow = true;
     core.receiveShadow = true;
     g.add(core);
 
     const t = s * 0.095;
     const h = s * 0.5 - t * 0.5;
-    // 12 outer structural timber frame rails along every box edge
-    const railH = new THREE.BoxGeometry(s, t, t);
-    const railV = new THREE.BoxGeometry(t, s, t);
-    const railD = new THREE.BoxGeometry(t, t, s);
+    // 12 beveled outer structural timber frame rails along every box edge
+    const railH = new RoundedBoxGeometry(s, t, t, 2, t * 0.22);
+    const railV = new RoundedBoxGeometry(t, s, t, 2, t * 0.22);
+    const railD = new RoundedBoxGeometry(t, t, s, 2, t * 0.22);
     for (const sy of [-1, 1]) {
       for (const sz of [-1, 1]) {
         const m = new THREE.Mesh(railH, crateFrameMat);
@@ -231,9 +241,9 @@ export async function createPhysicsWorld({
         g.add(m);
       }
     }
-    // Diagonal Z-braces across all 4 vertical side faces
+    // Diagonal Z-braces across all 4 vertical side faces (beveled edges!)
     const braceLen = s * 1.12;
-    const braceGeo = new THREE.BoxGeometry(braceLen, t * 0.72, t * 0.55);
+    const braceGeo = new RoundedBoxGeometry(braceLen, t * 0.72, t * 0.55, 1, t * 0.14);
     for (let i = 0; i < 4; i++) {
       const a = (i * Math.PI) / 2;
       const brace = new THREE.Mesh(braceGeo, crateFrameMat);
@@ -242,8 +252,8 @@ export async function createPhysicsWorld({
       brace.rotation.z = Math.PI * 0.25;
       g.add(brace);
     }
-    // Forged dark-iron corner rivet brackets on all 8 corners
-    const rivetGeo = new THREE.BoxGeometry(t * 1.12, t * 1.12, t * 1.12);
+    // Forged dark-iron chamfered corner rivet brackets on all 8 corners
+    const rivetGeo = new RoundedBoxGeometry(t * 1.12, t * 1.12, t * 1.12, 2, t * 0.24);
     for (const sx of [-1, 1]) {
       for (const sy of [-1, 1]) {
         for (const sz of [-1, 1]) {
@@ -807,6 +817,46 @@ export async function createPhysicsWorld({
     return { total: props.length, snapped, pulled, floating };
   }
 
+  // @gognaa #20 Systems That Collide: Active fires & campfire emit buoyant thermal updrafts!
+  // Only lift lightweight glass relics & jumping players (never launch heavy crates/barrels beside the hearth!).
+  function applyThermalUpdrafts(fires, campfirePos, dt, walkActive = false) {
+    if (dt <= 0) return;
+    const sources = [];
+    if (campfirePos) sources.push({ x: campfirePos.x, y: campfirePos.y, z: campfirePos.z, rad: 1.45, lift: 6.2, playerOnly: false });
+    if (fires) {
+      for (let i = 0; i < fires.length; i++) {
+        const f = fires[i];
+        sources.push({ x: f.x, y: f.y, z: f.z, rad: f.kind === 'tree' ? 2.6 : 1.5, lift: f.kind === 'tree' ? 9.5 : 6.8, playerOnly: false });
+      }
+    }
+    if (sources.length === 0) return;
+    for (const entry of bodies) {
+      // Only float lightweight Solstice Relics gently inside thermal plumes (keep crates, barrels & boulders grounded!)
+      if (entry.kind !== 'orb') continue;
+      const t = entry.rb.translation();
+      for (let s = 0; s < sources.length; s++) {
+        const src = sources[s];
+        const dx = t.x - src.x, dz = t.z - src.z;
+        const dy = t.y - src.y;
+        if (dy > 0.15 && dy < 4.5 && dx * dx + dz * dz < src.rad * src.rad) {
+          const up = src.lift * dt * (1.0 - dy / 4.8);
+          entry.rb.applyImpulse({ x: 0, y: up * 0.28, z: 0 }, true);
+        }
+      }
+    }
+    // Walk Mode player jumping over a fire/campfire rides the warm updraft higher!
+    if (walkActive && !player.onGround) {
+      for (let s = 0; s < sources.length; s++) {
+        const src = sources[s];
+        const dx = player.pos.x - src.x, dz = player.pos.z - src.z;
+        const dy = player.pos.y - src.y;
+        if (dy > -0.2 && dy < 5.5 && dx * dx + dz * dz < (src.rad + 0.4) * (src.rad + 0.4)) {
+          player.velY = Math.max(player.velY, 5.4);
+        }
+      }
+    }
+  }
+
   return {
     world,
     bodies,
@@ -815,6 +865,7 @@ export async function createPhysicsWorld({
     stepPlayer,
     enforceRulesOfNature,
     applyWeatherPhysics,
+    applyThermalUpdrafts,
     constrainCameraLocal,
     springDebug,
     resetCameraSpring,

@@ -12,11 +12,23 @@ function makePlasterTexture() {
   const rng = mulberry32(4242);
   ctx.fillStyle = '#e7dcc8';
   ctx.fillRect(0, 0, size, size);
-  const grad = ctx.createLinearGradient(0, size * 0.55, 0, size);
+  // #8 Nothing Is Clean: rising ground damp/grime + subtle moss streak near the base
+  const grad = ctx.createLinearGradient(0, size * 0.42, 0, size);
   grad.addColorStop(0, 'rgba(90, 74, 52, 0)');
-  grad.addColorStop(1, 'rgba(84, 70, 48, 0.34)');
+  grad.addColorStop(0.75, 'rgba(84, 70, 48, 0.24)');
+  grad.addColorStop(1, 'rgba(58, 52, 34, 0.52)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
+  // Subtle macro vertical rain stain bands so plaster walls never look uniformly clean
+  for (let s = 0; s < 14; s++) {
+    const sx = rng() * size;
+    const sw = 8 + rng() * 18;
+    const sg = ctx.createLinearGradient(sx, 0, sx, size * (0.45 + rng() * 0.5));
+    sg.addColorStop(0, 'rgba(96, 84, 66, 0.14)');
+    sg.addColorStop(1, 'rgba(96, 84, 66, 0)');
+    ctx.fillStyle = sg;
+    ctx.fillRect(sx, 0, sw, size);
+  }
   for (let i = 0; i < 160; i++) {
     const x = rng() * size, y = rng() * size, r = 2 + rng() * 8;
     ctx.fillStyle = rng() > 0.45 ? 'rgba(205, 188, 162, 0.25)' : 'rgba(130, 114, 92, 0.22)';
@@ -45,19 +57,23 @@ function makeStoneMasonryTexture(baseHex = '#8c8374', mortarHex = '#4f483e', rep
     let x = (r % 2) * -32;
     while (x < size) {
       const bw = 42 + Math.floor(rng() * 34);
-      const shade = 0.86 + rng() * 0.26;
-      const col = base.clone().multiplyScalar(shade).convertLinearToSRGB();
+      const shade = 0.80 + rng() * 0.34;
+      const warmShift = (rng() - 0.5) * 0.12;
+      const col = base.clone().multiplyScalar(shade);
+      col.r = Math.max(0, col.r + warmShift);
+      col.b = Math.max(0, col.b - warmShift * 0.7);
+      col.convertLinearToSRGB();
       const rr = Math.min(255, Math.floor(col.r * 255));
       const gg = Math.min(255, Math.floor(col.g * 255));
       const bb = Math.min(255, Math.floor(col.b * 255));
       ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
       ctx.beginPath();
-      ctx.roundRect(x + 2, r * rh + 2, bw - 4, rh - 4, 4);
+      ctx.roundRect(x + 2, r * rh + 2, bw - 4, rh - 4, 5);
       ctx.fill();
-      // Subtle top edge highlight & bottom crevice shadow on every stone course
-      ctx.fillStyle = 'rgba(255, 245, 228, 0.14)';
+      // #20 Subtle beveled top edge highlight & bottom crevice shadow on every stone course
+      ctx.fillStyle = 'rgba(255, 246, 228, 0.22)';
       ctx.fillRect(x + 5, r * rh + 3, bw - 10, 3);
-      ctx.fillStyle = 'rgba(28, 22, 16, 0.22)';
+      ctx.fillStyle = 'rgba(26, 20, 14, 0.30)';
       ctx.fillRect(x + 5, (r + 1) * rh - 5, bw - 10, 3);
       if (rng() > 0.72) {
         ctx.fillStyle = 'rgba(72, 102, 54, 0.24)';
@@ -1097,6 +1113,42 @@ export function buildArchitectureSystem(sharedUniforms, shrineOffset, islandOffs
     slab.rotation.y = i * 0.7;
     slab.receiveShadow = true;
     group.add(slab);
+  }
+
+  // #14 Darken the Corners: subtle radial contact AO shadow decals anchoring landmarks so nothing looks floaty!
+  const aoCanvas = document.createElement('canvas');
+  aoCanvas.width = 128; aoCanvas.height = 128;
+  const aoCtx = aoCanvas.getContext('2d');
+  const aoG = aoCtx.createRadialGradient(64, 64, 10, 64, 64, 62);
+  aoG.addColorStop(0.0, 'rgba(14, 11, 8, 0.56)');
+  aoG.addColorStop(0.55, 'rgba(16, 13, 10, 0.30)');
+  aoG.addColorStop(1.0, 'rgba(16, 13, 10, 0.0)');
+  aoCtx.fillStyle = aoG;
+  aoCtx.fillRect(0, 0, 128, 128);
+  const aoTex = new THREE.CanvasTexture(aoCanvas);
+  const aoGeo = new THREE.PlaneGeometry(1, 1);
+  aoGeo.rotateX(-Math.PI * 0.5);
+  const aoMat = new THREE.MeshBasicMaterial({
+    map: aoTex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -2,
+  });
+  function addContactAO(x, y, z, r) {
+    const disc = new THREE.Mesh(aoGeo, aoMat);
+    disc.position.set(x, y + 0.035, z);
+    disc.scale.set(r * 2, 1, r * 2);
+    group.add(disc);
+  }
+  addContactAO(PAVILION_POS.x, sampleMainTopHeight(PAVILION_POS.x, PAVILION_POS.z), PAVILION_POS.z, 3.85);
+  if (shrineOffset) addContactAO(shrineOffset.x, shrineOffset.y, shrineOffset.z, 4.4);
+  if (islandOffsets?.west) {
+    addContactAO(islandOffsets.west.x, islandOffsets.west.y + sampleWestTopHeight(0, 0), islandOffsets.west.z, 3.4);
+  }
+  if (islandOffsets?.north) {
+    addContactAO(islandOffsets.north.x, islandOffsets.north.y + sampleNorthTopHeight(0, 0), islandOffsets.north.z, 3.1);
   }
 
   return {

@@ -4,9 +4,9 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 
-import { createSkyMaterial } from './shaders.js';
+import { createSkyMaterial, CinematicLensShader } from './shaders.js';
 import { buildIslandSystem, sampleMainTopHeight, samplePathMask } from './island.js';
 import { buildFloraSystem } from './flora.js';
 import { buildArchitectureSystem } from './architecture.js';
@@ -45,11 +45,38 @@ scene.fog = new THREE.FogExp2(0xdcc29e, 0.0042);
 const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.25, 620);
 camera.position.set(36.0, 18.0, 49.0);
 
-// Subtle procedural IBL environment for brass/water reflections
+// #9 Give Metal a Sky: custom procedural outdoor Sky + Horizon + Sun + Dark Ground IBL (replaces indoor RoomEnvironment!)
 const pmrem = new THREE.PMREMGenerator(renderer);
-const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+const envScene = new THREE.Scene();
+const envSkyGeo = new THREE.SphereGeometry(20, 24, 16);
+const envSkyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  vertexShader: `varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */ `
+    varying vec3 vDir;
+    void main() {
+      vec3 d = normalize(vDir);
+      float up = d.y;
+      vec3 zenith = vec3(0.24, 0.50, 0.92);
+      vec3 horiz = vec3(0.96, 0.78, 0.56);
+      vec3 ground = vec3(0.09, 0.10, 0.08);
+      vec3 col = up >= 0.0 ? mix(horiz, zenith, pow(up, 0.55)) : mix(horiz * 0.45, ground, pow(-up, 0.5));
+      float sunDot = max(dot(d, normalize(vec3(0.6, 0.35, 0.7))), 0.0);
+      col += vec3(3.2, 2.5, 1.5) * pow(sunDot, 28.0);
+      // Soft cloud bands for metallic reflection breakup
+      float clouds = smoothstep(0.05, 0.45, up) * (0.5 + 0.5 * sin(d.x * 9.0 + d.z * 5.0)) * 0.25;
+      col += vec3(0.8, 0.84, 0.92) * clouds;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+envScene.add(new THREE.Mesh(envSkyGeo, envSkyMat));
+const envTex = pmrem.fromScene(envScene, 0.03).texture;
+envSkyGeo.dispose();
+envSkyMat.dispose();
+pmrem.dispose();
 scene.environment = envTex;
-scene.environmentIntensity = 0.28;
+scene.environmentIntensity = 0.58;
 
 // Linear HDR EffectComposer (half-res bloom cuts fill-rate ~4x with identically soft filmic glow!)
 const hdrTarget = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
@@ -59,11 +86,15 @@ const composer = new EffectComposer(renderer, hdrTarget);
 composer.addPass(new RenderPass(scene, camera));
 const bloomPass = new UnrealBloomPass(
   new THREE.Vector2(Math.max(2, Math.floor(window.innerWidth * 0.5)), Math.max(2, Math.floor(window.innerHeight * 0.5))),
-  0.22, // restrained natural filmic strength
+  0.24, // restrained natural filmic strength
   0.48, // soft radius
-  1.28  // high HDR threshold so only lanterns, beacon, sun glints & fireflies bloom cleanly
+  1.22  // high HDR threshold so only lanterns, fire, sun glints & relics bloom cleanly
 );
 composer.addPass(bloomPass);
+// #15 + #19 Lightweight combined Lens Pass (close-up peripheral focus + velocity-gated radial blur)
+const lensPass = new ShaderPass(CinematicLensShader);
+lensPass.uniforms.uTexel.value.set(1 / Math.max(1, window.innerWidth), 1 / Math.max(1, window.innerHeight));
+composer.addPass(lensPass);
 composer.addPass(new OutputPass());
 
 // =========================================================
@@ -444,15 +475,15 @@ const weatherState = { rain: 0, snow: 0, storm: 0, dryness: 0, snowAccum: 0 };
 const seasonFogColor = new THREE.Color();
 const stormGrey = new THREE.Color(0x525d6b);
 
-// Keyframed time-of-day atmospheric color stops
+// Keyframed time-of-day atmospheric color stops (#6 Lower the Sun + #12 Warm/Cool Contrast!)
 const TOD_STOPS = [
-  { t: 0.00, label: 'Night',  sunElev: -0.25, sunAz: -0.8, zenith: 0x070f21, horizon: 0x182b4b, bottom: 0x080f1d, sun: 0x9ec0f5, sunInt: 0.55, hemi: 0.42, night: 0.96, exp: 1.12, fog: 0x14223a },
-  { t: 0.14, label: 'Dawn',   sunElev: 0.16,  sunAz: 0.95, zenith: 0x26487a, horizon: 0xf2a57a, bottom: 0x2d354e, sun: 0xffc08c, sunInt: 2.35, hemi: 0.78, night: 0.28, exp: 1.06, fog: 0xdca082 },
-  { t: 0.34, label: 'Golden', sunElev: 0.38,  sunAz: 0.62, zenith: 0x1f5291, horizon: 0xedc28a, bottom: 0x2e4359, sun: 0xffe2a8, sunInt: 3.15, hemi: 0.95, night: 0.0,  exp: 1.04, fog: 0xdcc29e },
-  { t: 0.50, label: 'Noon',   sunElev: 0.85,  sunAz: 0.15, zenith: 0x1d68b8, horizon: 0xc2dcf2, bottom: 0x4b7096, sun: 0xfff5e0, sunInt: 3.35, hemi: 1.1,  night: 0.0,  exp: 0.98, fog: 0xbad4ea },
-  { t: 0.64, label: 'Dusk',   sunElev: 0.12,  sunAz: -0.95, zenith: 0x252d62, horizon: 0xeb7f5a, bottom: 0x222038, sun: 0xff9d66, sunInt: 2.25, hemi: 0.68, night: 0.36, exp: 1.08, fog: 0xc7775f },
-  { t: 0.84, label: 'Night',  sunElev: -0.22, sunAz: -0.85, zenith: 0x060d1d, horizon: 0x16294a, bottom: 0x070d1a, sun: 0x9ec0f5, sunInt: 0.62, hemi: 0.44, night: 0.95, exp: 1.15, fog: 0x122036 },
-  { t: 1.00, label: 'Night',  sunElev: -0.25, sunAz: -0.8, zenith: 0x070f21, horizon: 0x182b4b, bottom: 0x080f1d, sun: 0x9ec0f5, sunInt: 0.55, hemi: 0.42, night: 0.96, exp: 1.12, fog: 0x14223a },
+  { t: 0.00, label: 'Night',  sunElev: -0.25, sunAz: -0.8, zenith: 0x050f26, horizon: 0x152f59, bottom: 0x081329, sun: 0x82b4ff, sunInt: 0.62, hemi: 0.52, night: 0.96, exp: 1.12, fog: 0x102240 },
+  { t: 0.14, label: 'Dawn',   sunElev: 0.17,  sunAz: 0.95, zenith: 0x214780, horizon: 0xf4a072, bottom: 0x283654, sun: 0xffb87e, sunInt: 2.55, hemi: 0.80, night: 0.28, exp: 1.06, fog: 0xdda180 },
+  { t: 0.34, label: 'Golden', sunElev: 0.24,  sunAz: 0.72, zenith: 0x1a5096, horizon: 0xf0be82, bottom: 0x293f5a, sun: 0xffd592, sunInt: 3.35, hemi: 0.94, night: 0.0,  exp: 1.05, fog: 0xe2bc8e },
+  { t: 0.50, label: 'Noon',   sunElev: 0.82,  sunAz: 0.18, zenith: 0x1a68be, horizon: 0xc2dcf2, bottom: 0x456b94, sun: 0xfff5e0, sunInt: 3.35, hemi: 1.1,  night: 0.0,  exp: 0.98, fog: 0xbcd6ee },
+  { t: 0.64, label: 'Dusk',   sunElev: 0.14,  sunAz: -0.92, zenith: 0x1c2c68, horizon: 0xf07850, bottom: 0x1e203d, sun: 0xff9458, sunInt: 2.45, hemi: 0.70, night: 0.36, exp: 1.08, fog: 0xcf7758 },
+  { t: 0.84, label: 'Night',  sunElev: -0.22, sunAz: -0.85, zenith: 0x050e24, horizon: 0x142c54, bottom: 0x071226, sun: 0x82b4ff, sunInt: 0.68, hemi: 0.54, night: 0.95, exp: 1.15, fog: 0x0f203d },
+  { t: 1.00, label: 'Night',  sunElev: -0.25, sunAz: -0.8, zenith: 0x050f26, horizon: 0x152f59, bottom: 0x081329, sun: 0x82b4ff, sunInt: 0.62, hemi: 0.52, night: 0.96, exp: 1.12, fog: 0x102240 },
 ];
 
 const cA = new THREE.Color();
@@ -506,10 +537,15 @@ function applyTimeOfDay(t) {
   renderer.toneMappingExposure = THREE.MathUtils.lerp(s0.exp, s1.exp, f);
 
   const nf = sharedUniforms.uNightFactor.value;
-  arch.porchLight.intensity = THREE.MathUtils.lerp(1.4, 4.4, nf);
-  arch.beaconLight.intensity = THREE.MathUtils.lerp(1.6, 6.2, nf);
-  if (arch.gazeboLight) arch.gazeboLight.intensity = THREE.MathUtils.lerp(1.2, 5.2, nf);
-  bloomPass.strength = THREE.MathUtils.lerp(0.20, 0.30, nf);
+  // #12 Mix Warm and Cold: cool sapphire night sky fill vs rich warm campfire & lantern keys
+  hemiLight.groundColor.setHex(0x5c4832).lerp(cA.setHex(0x1b2c4a), nf * 0.85);
+  rimLight.color.setHex(0x6ea6f0).lerp(cA.setHex(0x5d8ee6), nf);
+  rimLight.intensity = THREE.MathUtils.lerp(0.68, 1.05, nf);
+  arch.porchLight.intensity = THREE.MathUtils.lerp(1.6, 5.2, nf);
+  arch.beaconLight.intensity = THREE.MathUtils.lerp(1.8, 7.0, nf);
+  if (arch.gazeboLight) arch.gazeboLight.intensity = THREE.MathUtils.lerp(1.4, 6.0, nf);
+  if (arch.campfireLight) arch.campfireLight.intensity = THREE.MathUtils.lerp(3.2, 6.8, nf);
+  bloomPass.strength = THREE.MathUtils.lerp(0.22, 0.34, nf);
 
   const nextLabel = f < 0.5 ? s0.label : s1.label;
   if (timeReadoutEl && nextLabel !== lastTimeLabel) {
@@ -728,26 +764,45 @@ for (const bus of ['master', 'music', 'ambience', 'sfx']) {
   });
 }
 
+// @gognaa #3 Combo Meter + #6 Synergy + #20 Systems That Collide (lightweight Elemental Chain Tracker!)
+let elemChain = 0;
+let elemChainTimer = 0;
+let lastElemAction = '';
+function recordElemChain(kind, label) {
+  const fresh = elemChainTimer > 0 && lastElemAction && lastElemAction !== kind;
+  elemChain = fresh ? Math.min(6, elemChain + 1) : 1;
+  elemChainTimer = 6.0;
+  lastElemAction = kind;
+  if (elemChain >= 2) {
+    audio.playChainChime?.(elemChain);
+    showToast(`Chain ×${elemChain} · ${label}`);
+    if (elemChain >= 3) {
+      elements.triggerWindPluck(18);
+    }
+  } else {
+    showToast(label);
+  }
+}
+
 document.querySelector('#btn-gust')?.addEventListener('click', () => {
   if (!physicsWorld) return showToast('Physics still initializing…');
   physicsWorld.applyWindGust();
   elements.triggerWindPluck(32);
+  const fanned = elements.fanActiveFires ? elements.fanActiveFires(1.0) : 0;
   audio.playWindGust();
-  showToast('Wind gust! Petals plucked & carried downwind');
+  if (fanned > 0) recordElemChain('wind', `Wind fanned ${fanned} fire(s) downwind!`);
+  else showToast('Wind gust! Petals plucked & carried downwind');
 });
 document.querySelector('#btn-ignite')?.addEventListener('click', () => {
   const hit = elements.igniteNearest();
-  showToast(hit ? `Ignited ${hit}! Fire spreads downwind` : 'No dry flammable props left');
+  if (hit) recordElemChain('fire', `Ignited ${hit}! Rising heat & sparks spread downwind`);
+  else showToast('No dry flammable props left');
 });
 document.querySelector('#btn-splash')?.addEventListener('click', () => {
   const res = elements.splashWater();
-  showToast(
-    res.sprouted > 0
-      ? `Rain awakened ${res.sprouted} stump(s) & washed ash clean!`
-      : res.extinguished > 0
-        ? `Doused ${res.extinguished} fire(s) in steam & watered trees`
-        : 'Watered biome (regrowth & soil healing boosted)'
-  );
+  if (res.sprouted > 0) recordElemChain('water', `Rain awakened ${res.sprouted} stump(s) & washed ash clean!`);
+  else if (res.extinguished > 0) recordElemChain('steam', `Steam! Doused ${res.extinguished} fire(s) & watered trees`);
+  else showToast('Watered biome (regrowth & soil healing boosted)');
 });
 document.querySelector('#btn-elem-reset')?.addEventListener('click', () => {
   elements.resetAll();
@@ -1163,8 +1218,11 @@ function onResize() {
   renderer.setSize(w, h);
   composer.setSize(w, h);
   bloomPass.setSize(Math.max(2, Math.floor(w * 0.5)), Math.max(2, Math.floor(h * 0.5)));
+  lensPass.uniforms.uTexel.value.set(1 / Math.max(1, w), 1 / Math.max(1, h));
 }
 window.addEventListener('resize', onResize);
+const _prevCamPos = new THREE.Vector3().copy(camera.position);
+let _lensSpeedSmooth = 0;
 
 let firstFrame = true;
 renderer.setAnimationLoop((now) => {
@@ -1309,12 +1367,14 @@ renderer.setAnimationLoop((now) => {
     arch.skySkiff.rotation.z = Math.sin(elapsed * 0.65) * 0.045;
   }
   if (arch.campfireLight) {
-    arch.campfireLight.intensity = 2.4 + Math.sin(elapsed * 13.0) * 0.45 + Math.sin(elapsed * 21.0) * 0.22;
+    const cfNight = sharedUniforms.uNightFactor.value;
+    arch.campfireLight.intensity = THREE.MathUtils.lerp(2.6, 6.4, cfNight) + Math.sin(elapsed * 13.0) * 0.5 + Math.sin(elapsed * 21.0) * 0.25;
   }
 
-  // Step Rapier3D rigid-body physics in island-local space + seasonal friction/wind drag
+  // Step Rapier3D rigid-body physics in island-local space + seasonal friction/wind drag + buoyant fire thermals
   if (physicsWorld) {
     physicsWorld.applyWeatherPhysics(dt, weatherState, elapsed);
+    physicsWorld.applyThermalUpdrafts?.(elements.getActiveFires(), arch.campfireWorldPos, dt, walkMode);
     physicsWorld.step(dt);
   }
 
@@ -1519,6 +1579,21 @@ renderer.setAnimationLoop((now) => {
       weather: weatherState,
     });
   }
+
+  // Decay elemental chain combo timer (#3 Combo Meter)
+  if (elemChainTimer > 0) {
+    elemChainTimer = Math.max(0, elemChainTimer - rawDt);
+    if (elemChainTimer === 0) { elemChain = 0; lastElemAction = ''; }
+  }
+
+  // #15 Close-up peripheral focus (strictly Animal Follow POV) + #19 velocity-gated radial speed blur (ZERO on idle/slow turns!)
+  const camVel = rawDt > 0.001 ? camera.position.distanceTo(_prevCamPos) / rawDt : 0;
+  _prevCamPos.copy(camera.position);
+  const wantSpeedBlur = Math.min(1.0, Math.max(0.0, (camVel - 16.0) / 30.0));
+  _lensSpeedSmooth = THREE.MathUtils.lerp(_lensSpeedSmooth, wantSpeedBlur, 1 - Math.exp(-rawDt * 8.0));
+  const wantFocus = followAnimalName && !tourActive ? 0.52 : 0.0;
+  lensPass.uniforms.uFocusAmt.value = THREE.MathUtils.lerp(lensPass.uniforms.uFocusAmt.value, wantFocus, 1 - Math.exp(-rawDt * 5.0));
+  lensPass.uniforms.uSpeedBlur.value = _lensSpeedSmooth;
 
   composer.render();
 

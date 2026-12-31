@@ -1303,12 +1303,38 @@ export function createElementalEngine({
     return out;
   }
 
+  // @gognaa #6 Synergy + #20 Systems That Collide: Wind gusts fan active fires hotter & cast extra sparks downwind!
+  function fanActiveFires(boost = 1.0) {
+    let fanned = 0;
+    for (const e of entities) {
+      if (!e.burning) continue;
+      e.burn = Math.min(1.0, e.burn + 0.14 * boost);
+      e.temp = Math.min(1.5, e.temp + 0.35 * boost);
+      const p = getEntityPos(e);
+      for (let k = 0; k < 14; k++) {
+        firePool.spawn(
+          p.x + (Math.random() - 0.5) * 0.6,
+          p.y + 0.4 + Math.random() * 0.8,
+          p.z + (Math.random() - 0.5) * 0.6,
+          3.2 + Math.random() * 2.5,
+          1.6 + Math.random() * 1.8,
+          (Math.random() - 0.5) * 1.8,
+          0.95 + Math.random() * 0.5,
+          0.16
+        );
+      }
+      fanned++;
+    }
+    return fanned;
+  }
+
   return {
     syncDynamicBodies,
     syncTrees,
     removeEntityByMesh,
     getActiveFires,
     igniteNearest,
+    fanActiveFires,
     finishBurn,
     setRegrowStage,
     splashWater,

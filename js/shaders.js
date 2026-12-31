@@ -383,6 +383,8 @@ export function applyIslandTerrainShader(material, sharedUniforms) {
         float wWet = clamp(vWetness, 0.0, 1.0);
 
         float cobbleEdge = worleyCracks2(wp.xz * 2.15).y;
+        float cobbleCellHash = hash21(floor(wp.xz * 2.15));
+        float macroStain = fbm2(wp.xz * 0.28 + vec2(4.2, -6.1));
         vec4 hVals = vec4(
           fineDetail * 0.72,
           smoothstep(0.02, 0.25, cobbleEdge) * 0.82,
@@ -391,12 +393,26 @@ export function applyIslandTerrainShader(material, sharedUniforms) {
         );
         vec4 bw = heightBlendWeights(vec4(wGrass, wPath, wRock, wWet), hVals, 0.22);
 
-        vec3 cobbleCol = mix(pathStone * 0.76, pathStone * 1.18, smoothstep(0.18, 0.62, fineDetail));
-        cobbleCol *= mix(0.62, 1.0, smoothstep(0.02, 0.10, cobbleEdge));
+        // #17 Break the Repeat: per-stone tint + macro weathering blotches + mossy mortar seams
+        vec3 cobbleTint = mix(vec3(0.86, 0.84, 0.80), vec3(1.12, 1.04, 0.94), cobbleCellHash);
+        vec3 cobbleCol = pathStone * cobbleTint * mix(0.74, 1.18, smoothstep(0.18, 0.62, fineDetail));
+        cobbleCol *= mix(0.76, 1.08, macroStain);
+        float mortarAO = smoothstep(0.015, 0.095, cobbleEdge);
+        cobbleCol = mix(mossDeep * 0.85, cobbleCol, mortarAO);
+        cobbleCol *= mix(0.60, 1.0, mortarAO);
 
         vec3 wetBed = mix(vec3(0.08, 0.11, 0.10), vec3(0.18, 0.16, 0.11), fineDetail);
 
         vec3 albedo = grassCol * bw.x + cobbleCol * bw.y + cliffCol * bw.z + wetBed * bw.w;
+
+        // #1 Wet the Ground (Cobblestone paths ONLY — stretched soft specular streaks in rain; grass stays matte!)
+        if (wPath > 0.25 && dampEnv > 0.08 && wn.y > 0.75) {
+          vec3 Vc = normalize(cameraPosition - vWorldPos);
+          vec3 Lc = normalize(uSunDir);
+          vec3 Hc = normalize(Lc + Vc);
+          float streak = pow(max(dot(wn, Hc), 0.0), mix(18.0, 42.0, dampEnv)) * smoothstep(0.35, 0.75, macroStain);
+          albedo += uSunColor * streak * dampEnv * wPath * 0.26;
+        }
 
         // Subtle hanging moss creeping down the upper cliff rim
         float rimBand = smoothstep(0.85, 2.25, wp.y) * smoothstep(0.0, 0.45, wn.y + 0.36);
@@ -438,9 +454,10 @@ export function applyIslandTerrainShader(material, sharedUniforms) {
           albedo += uSunColor * caustic * depthFade * 0.28;
         }
 
-        // Underside crevice darkening / baked cavity approximation
-        float undersideAO = mix(0.56, 1.0, smoothstep(-10.0, 2.2, wp.y));
-        vec3 finalAlbed = albedo * undersideAO;
+        // #14 Underside crevice darkening + base-of-slope hollow cavity AO
+        float undersideAO = mix(0.54, 1.0, smoothstep(-10.0, 2.2, wp.y));
+        float hollowAO = mix(0.84, 1.0, smoothstep(0.58, 0.94, wn.y + fineDetail * 0.12));
+        vec3 finalAlbed = albedo * undersideAO * mix(1.0, hollowAO, slopeUp);
 
         // Localized biome SCORCH & ASH patches underneath burning/burned crates & stumps (heals in rain!)
         float sc = 0.0;
@@ -1127,9 +1144,9 @@ export function createSunbeamMaterial(sharedUniforms) {
       void main() {
         vec3 V = normalize(cameraPosition - vWorldPos);
         float edge = pow(abs(dot(normalize(vNormalW), V)), 2.1);
-        float along = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.15, vUv.y);
-        float wisp = 0.65 + 0.35 * fbm2(vec2(vUv.x * 5.0 + uTime * 0.06, vUv.y * 2.5));
-        float alpha = edge * along * wisp * 0.095 * (1.0 - uNightFactor * 0.88);
+        float along = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.18, vUv.y);
+        float wisp = 0.62 + 0.38 * fbm2(vec2(vUv.x * 5.0 + uTime * 0.055, vUv.y * 2.5));
+        float alpha = edge * along * wisp * 0.145 * (1.0 - uNightFactor * 0.88);
         gl_FragColor = vec4(uSunColor * alpha, 1.0);
       }
     `,
@@ -1563,3 +1580,66 @@ export function createSparkParticleMaterial() {
     `,
   });
 }
+
+// Lightweight combined post-process Lens Pass:
+//   - #15 Blur the Background: subtle distance-weighted peripheral softness during close-up Animal POV
+//   - #19 Blur the Speed: velocity-gated radial edge motion blur (ZERO blur when still or turning slowly!)
+export const CinematicLensShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uFocusAmt: { value: 0.0 },
+    uSpeedBlur: { value: 0.0 },
+    uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uFocusAmt;
+    uniform float uSpeedBlur;
+    uniform vec2 uTexel;
+    varying vec2 vUv;
+
+    void main() {
+      vec2 toEdge = vUv - vec2(0.5);
+      float dist = length(toEdge * vec2(1.12, 1.0));
+
+      // Fast path when both effects are inactive (essentially zero GPU cost!)
+      if (uFocusAmt < 0.004 && uSpeedBlur < 0.004) {
+        gl_FragColor = texture2D(tDiffuse, vUv);
+        return;
+      }
+
+      vec3 col = texture2D(tDiffuse, vUv).rgb;
+      float wSum = 1.0;
+
+      // #15 Subtle close-up peripheral bokeh softening (leaves center subject razor sharp!)
+      float dofMask = smoothstep(0.32, 0.78, dist) * uFocusAmt;
+      if (dofMask > 0.01) {
+        vec2 r = uTexel * (2.6 * dofMask);
+        col += texture2D(tDiffuse, clamp(vUv + vec2( r.x,  r.y), 0.001, 0.999)).rgb * 0.65;
+        col += texture2D(tDiffuse, clamp(vUv + vec2(-r.x,  r.y), 0.001, 0.999)).rgb * 0.65;
+        col += texture2D(tDiffuse, clamp(vUv + vec2( r.x, -r.y), 0.001, 0.999)).rgb * 0.65;
+        col += texture2D(tDiffuse, clamp(vUv + vec2(-r.x, -r.y), 0.001, 0.999)).rgb * 0.65;
+        wSum += 2.6;
+      }
+
+      // #19 Velocity-gated radial edge blur (keeps center sightline crisp!)
+      float spdMask = smoothstep(0.24, 0.85, dist) * uSpeedBlur;
+      if (spdMask > 0.005) {
+        vec2 dir = normalize(toEdge + vec2(1e-5)) * (spdMask * 0.011);
+        col += texture2D(tDiffuse, clamp(vUv - dir * 1.0, 0.001, 0.999)).rgb * 0.55;
+        col += texture2D(tDiffuse, clamp(vUv - dir * 2.0, 0.001, 0.999)).rgb * 0.35;
+        col += texture2D(tDiffuse, clamp(vUv - dir * 3.0, 0.001, 0.999)).rgb * 0.20;
+        wSum += 1.1;
+      }
+
+      gl_FragColor = vec4(col / wSum, 1.0);
+    }
+  `,
+};

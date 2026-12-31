@@ -353,6 +353,107 @@ export function createAnimalSystem({
   }
   for (let hi = 0; hi < MAX_HOLES; hi++) dugHoles.push(createDugHoleSlot());
 
+  // ---- #16 Leave Footprints: 1-draw-call feathered radial paw/hoof depressions (zero hard coin discs!) ----
+  function makeFootprintTexture() {
+    const c = document.createElement('canvas');
+    c.width = 64; c.height = 64;
+    const x = c.getContext('2d');
+    x.clearRect(0, 0, 64, 64);
+    // Soft feathered recessed shadow pit
+    const g = x.createRadialGradient(32, 34, 4, 32, 32, 26);
+    g.addColorStop(0.0, 'rgba(30, 36, 46, 0.72)');
+    g.addColorStop(0.55, 'rgba(42, 48, 58, 0.42)');
+    g.addColorStop(0.82, 'rgba(220, 228, 238, 0.16)'); // subtle raised outer lip highlight
+    g.addColorStop(1.0, 'rgba(220, 228, 238, 0.0)');
+    x.fillStyle = g;
+    x.beginPath();
+    x.ellipse(32, 32, 22, 27, 0, 0, Math.PI * 2);
+    x.fill();
+    // 4 tiny organic toe/paw pad indents near front
+    x.fillStyle = 'rgba(18, 24, 34, 0.55)';
+    for (const [tx, ty, tr] of [[22, 18, 4.2], [29, 14, 4.2], [35, 14, 4.2], [42, 18, 4.2]]) {
+      x.beginPath(); x.ellipse(tx, ty, tr, tr * 1.15, 0, 0, Math.PI * 2); x.fill();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+  const MAX_PRINTS = 120;
+  const printPitGeo = new THREE.PlaneGeometry(0.24, 0.30);
+  printPitGeo.rotateX(-Math.PI * 0.5);
+  const printPitMat = new THREE.MeshBasicMaterial({
+    map: makeFootprintTexture(),
+    color: 0xb0c2d6,
+    transparent: true,
+    opacity: 0.48,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -2,
+  });
+  const printPitInst = new THREE.InstancedMesh(printPitGeo, printPitMat, MAX_PRINTS);
+  printPitInst.frustumCulled = false;
+  const printSlots = Array.from({ length: MAX_PRINTS }, () => ({ active: false, x: 0, y: -999, z: 0, yaw: 0, sx: 1, sz: 1, life: 0 }));
+  let printCursor = 0;
+  const _pMat = new THREE.Matrix4();
+  const _pPos = new THREE.Vector3();
+  const _pQuat = new THREE.Quaternion();
+  const _pScale = new THREE.Vector3();
+  const _pEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  for (let pi = 0; pi < MAX_PRINTS; pi++) {
+    _pMat.makeScale(0, 0, 0);
+    printPitInst.setMatrixAt(pi, _pMat);
+  }
+  printPitInst.instanceMatrix.needsUpdate = true;
+  group.add(printPitInst);
+
+  function stampFootprint(wx, gy, wz, yaw, size = 1.0) {
+    const s = printSlots[printCursor];
+    printCursor = (printCursor + 1) % MAX_PRINTS;
+    s.active = true;
+    s.x = wx;
+    s.y = gy + 0.022;
+    s.z = wz;
+    s.yaw = yaw;
+    s.sx = size;
+    s.sz = size;
+    s.life = 1.0;
+  }
+
+  // ---- #14 Darken the Corners: 1-draw-call InstancedMesh Contact AO under every land animal ----
+  const MAX_ANIM_AO = 12;
+  const aoC = document.createElement('canvas');
+  aoC.width = 64; aoC.height = 64;
+  const aoX = aoC.getContext('2d');
+  const aoGrad = aoX.createRadialGradient(32, 32, 4, 32, 32, 30);
+  aoGrad.addColorStop(0.0, 'rgba(12, 10, 8, 0.46)');
+  aoGrad.addColorStop(0.55, 'rgba(14, 12, 10, 0.22)');
+  aoGrad.addColorStop(1.0, 'rgba(14, 12, 10, 0.0)');
+  aoX.fillStyle = aoGrad;
+  aoX.fillRect(0, 0, 64, 64);
+  const animAoGeo = new THREE.PlaneGeometry(1, 1);
+  animAoGeo.rotateX(-Math.PI * 0.5);
+  const animAoMat = new THREE.MeshBasicMaterial({
+    map: new THREE.CanvasTexture(aoC),
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -2,
+  });
+  const animAoInst = new THREE.InstancedMesh(animAoGeo, animAoMat, MAX_ANIM_AO);
+  animAoInst.frustumCulled = false;
+  for (let ai = 0; ai < MAX_ANIM_AO; ai++) {
+    _pMat.makeScale(0, 0, 0);
+    animAoInst.setMatrixAt(ai, _pMat);
+  }
+  animAoInst.instanceMatrix.needsUpdate = true;
+  group.add(animAoInst);
+
+  const _mudPitCol = new THREE.Color(0x523926);
+  const _snowPitCol = new THREE.Color(0x9ab0c7);
+  let _printRefreshAccum = 0;
+
   function digOrDeepenHole(wx, wz, info, growAmt, yaw) {
     // Reuse existing nearby hole within 1.15m so digging repeatedly widens the real hole!
     let slot = null;
@@ -682,14 +783,21 @@ export function createAnimalSystem({
           c.receiveShadow = true;
           if (c.material) {
             c.material = c.material.clone();
-            c.material.color.multiply(new THREE.Color(sp.tint));
-            c.material.roughness = sp.spirit ? 0.46 : sp.frost ? 0.56 : 0.76;
-            if (sp.spirit) {
-              c.material.emissive = new THREE.Color(0xffb84d);
-              c.material.emissiveIntensity = 0.28;
-            } else if (sp.frost) {
-              c.material.emissive = new THREE.Color(0x5da4dc);
-              c.material.emissiveIntensity = 0.14;
+            const isEye = /eye|pupil|cornea/i.test(`${c.name} ${c.material.name || ''}`);
+            if (isEye) {
+              // #4 Life in the Eyes: wet glossy corneal specular sheen
+              c.material.roughness = 0.04;
+              c.material.metalness = 0.08;
+            } else {
+              c.material.color.multiply(new THREE.Color(sp.tint));
+              c.material.roughness = sp.spirit ? 0.46 : sp.frost ? 0.56 : 0.76;
+              if (sp.spirit) {
+                c.material.emissive = new THREE.Color(0xffb84d);
+                c.material.emissiveIntensity = 0.28;
+              } else if (sp.frost) {
+                c.material.emissive = new THREE.Color(0x5da4dc);
+                c.material.emissiveIntensity = 0.14;
+              }
             }
             mats.push({ mat: c.material, baseColor: c.material.color.clone(), baseRough: c.material.roughness });
           }
@@ -1987,6 +2095,72 @@ export function createAnimalSystem({
           a.callCooldown = 16.0 + rng() * 24.0;
         }
       }
+
+      // #16 Leave Footprints: stamp alternating recessed snow/mud tracks with raised rims when walking!
+      if ((snowAccum > 0.16 || rain > 0.24) && a.speed > 0.28 && !a.onBridge) {
+        a._printDist = (a._printDist ?? 0) + a.speed * dt;
+        const stride = a.species === 'horse' ? 0.92 : 0.56;
+        if (a._printDist >= stride) {
+          a._printDist = 0;
+          a._printSide = -(a._printSide ?? 1);
+          const sideOff = (a.species === 'horse' ? 0.24 : 0.14) * a._printSide;
+          const px = a.pos.x + Math.cos(a.heading) * sideOff;
+          const pz = a.pos.z - Math.sin(a.heading) * sideOff;
+          stampFootprint(px, a.pos.y, pz, a.heading, a.species === 'horse' ? 1.32 : 0.78);
+        }
+      }
+    }
+
+    // Update #14 Animal Contact AO InstancedMesh (1 draw call for all land animals!)
+    let aoIdx = 0;
+    for (let i = 0; i < animals.length && aoIdx < MAX_ANIM_AO; i++) {
+      const a = animals[i];
+      if (a.species === 'duck') continue;
+      const sx = a.species === 'horse' ? 1.55 : 0.88;
+      const sz = a.species === 'horse' ? 2.65 : 1.48;
+      const hopFade = Math.max(0.35, 1.0 - (a.jumpY ?? 0) * 0.45);
+      _pPos.set(a.pos.x, a.pos.y + 0.032, a.pos.z);
+      _pEuler.set(0, a.heading, 0);
+      _pQuat.setFromEuler(_pEuler);
+      _pScale.set(sx * hopFade, 1, sz * hopFade);
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      animAoInst.setMatrixAt(aoIdx++, _pMat);
+    }
+    while (aoIdx < MAX_ANIM_AO) {
+      _pMat.makeScale(0, 0, 0);
+      animAoInst.setMatrixAt(aoIdx++, _pMat);
+    }
+    animAoInst.instanceMatrix.needsUpdate = true;
+
+    // Update #16 Footprints fade/refill (snow refills tracks gradually, dry ground clears quickly!)
+    const isSoftGround = snowAccum > 0.16 || rain > 0.24;
+    const pFadeRate = isSoftGround ? (0.045 + snow * 0.055 + rain * 0.075) : 0.45;
+    _printRefreshAccum += dt;
+    if (_printRefreshAccum >= 0.06) {
+      const stepFade = _printRefreshAccum * pFadeRate;
+      _printRefreshAccum = 0;
+      const snowMix = Math.min(1.0, Math.max(0.0, snowAccum * 1.4));
+      printPitMat.color.copy(_mudPitCol).lerp(_snowPitCol, snowMix);
+      printPitMat.opacity = isSoftGround ? THREE.MathUtils.lerp(0.38, 0.56, snowMix) : 0.18;
+      for (let pi = 0; pi < MAX_PRINTS; pi++) {
+        const s = printSlots[pi];
+        if (!s.active) continue;
+        s.life -= stepFade;
+        if (s.life <= 0.02) {
+          s.active = false;
+          _pMat.makeScale(0, 0, 0);
+          printPitInst.setMatrixAt(pi, _pMat);
+          continue;
+        }
+        const scFade = Math.min(1.0, s.life * 1.6);
+        _pPos.set(s.x, s.y, s.z);
+        _pEuler.set(0, s.yaw, 0);
+        _pQuat.setFromEuler(_pEuler);
+        _pScale.set(s.sx * (0.78 + 0.22 * scFade), 1, s.sz * (0.78 + 0.22 * scFade));
+        _pMat.compose(_pPos, _pQuat, _pScale);
+        printPitInst.setMatrixAt(pi, _pMat);
+      }
+      printPitInst.instanceMatrix.needsUpdate = true;
     }
   }
 

@@ -1002,6 +1002,29 @@ export function createSpatialAudioEngine() {
     setTimeout(() => { try { pan.disconnect(); } catch {} }, 1200);
   }
 
+  // Ascending crystalline chime synced to @gognaa #3 Elemental Chain combo steps
+  function playChainChime(step = 2) {
+    if (!enabled || !ctx) return;
+    const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+    const freq = scale[Math.min(scale.length - 1, Math.max(0, step - 1))];
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'triangle';
+    osc2.type = 'sine';
+    osc.frequency.setValueAtTime(freq, t);
+    osc2.frequency.setValueAtTime(freq * 1.5, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.14, t + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.95);
+    osc.connect(g); osc2.connect(g);
+    g.connect(sfxBus);
+    if (reverbSend) g.connect(reverbSend);
+    osc.start(t); osc2.start(t);
+    osc.stop(t + 1.0); osc2.stop(t + 1.0);
+  }
+
   return {
     init,
     setEnabled,
@@ -1020,6 +1043,7 @@ export function createSpatialAudioEngine() {
     playFoxYip,
     playDuckQuack,
     playHorseWhinny,
+    playChainChime,
     update,
   };
 }

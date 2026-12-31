@@ -143,12 +143,14 @@ export function createSkyMaterial(uniforms) {
         float belt = exp(-abs(up) * 7.5);
         sky = mix(sky, uHorizonColor * 1.18, belt * 0.45);
 
-        // Mie forward-scattered sun halo + crisp solar disc
+        // Mie forward-scattered sun halo + crisp solar disc (fade completely below horizon / at night so NO second blue moon!)
+        float sunAbove = smoothstep(-0.04, 0.08, uSunDir.y);
+        float sunVis = sunAbove * smoothstep(0.88, 0.18, uNightFactor);
         float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
         float haloWide = pow(sunDot, 5.0) * 0.34;
         float haloTight = pow(sunDot, 42.0) * 0.95;
         float sunDisc = smoothstep(0.9985, 0.9996, sunDot) * 8.5;
-        sky += uSunColor * (haloWide + haloTight + sunDisc) * (1.0 - uNightFactor * 0.85);
+        sky += uSunColor * (haloWide + haloTight + sunDisc) * sunVis;
 
         // Crisp twinkling night stars when dusk/night settles
         if (uNightFactor > 0.05 && up > -0.05) {
@@ -162,12 +164,12 @@ export function createSkyMaterial(uniforms) {
             float vis = smoothstep(-0.02, 0.28, up) * uNightFactor;
             sky += vec3(0.85, 0.92, 1.0) * star * twinkle * vis * 1.9;
           }
-          // Subtle crescent moon opposite the sun
+          // Single clear moon opposite the sun (matches exact moonlight shadow vector in main.js!)
           vec3 moonDir = normalize(vec3(-uSunDir.x * 0.8, max(0.32, -uSunDir.y * 0.85 + 0.28), -uSunDir.z * 0.8));
           float md = max(dot(d, moonDir), 0.0);
           float moonDisc = smoothstep(0.9978, 0.9988, md);
           float moonHalo = pow(md, 16.0) * 0.28;
-          sky += vec3(0.68, 0.82, 1.0) * (moonDisc * 2.8 + moonHalo) * uNightFactor;
+          sky += vec3(0.76, 0.87, 1.0) * (moonDisc * 2.8 + moonHalo) * smoothstep(0.30, 0.72, uNightFactor);
         }
 
         // High drifting wispy cirrus/cumulus cloud strata

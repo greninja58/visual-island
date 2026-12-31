@@ -514,12 +514,21 @@ function applyTimeOfDay(t) {
   _sunDirTmp.set(Math.cos(az) * Math.cos(elev), Math.sin(elev), Math.sin(az) * Math.cos(elev)).normalize();
   sharedUniforms.uSunDir.value.copy(_sunDirTmp);
 
-  // Keep directional light elevated gracefully even at night (moonlight angle)
-  _lightDirTmp.copy(_sunDirTmp);
-  if (_lightDirTmp.y < 0.22) {
-    _lightDirTmp.y = 0.48;
-    _lightDirTmp.x = -_lightDirTmp.x;
-    _lightDirTmp.normalize();
+  // Align directional shadow caster EXACTLY with the visible sky sun (day/dawn/dusk) or moon (night)!
+  // Never flip X/Z during low sun angles — shadows must always fall straight away from the light in the sky.
+  if (_sunDirTmp.y >= 0.0) {
+    _lightDirTmp.copy(_sunDirTmp);
+    if (_lightDirTmp.y < 0.16) {
+      _lightDirTmp.y = 0.16;
+      _lightDirTmp.normalize();
+    }
+  } else {
+    // Exact same moonDir vector used in createSkyMaterial (shaders.js)
+    _lightDirTmp.set(
+      -_sunDirTmp.x * 0.8,
+      Math.max(0.32, -_sunDirTmp.y * 0.85 + 0.28),
+      -_sunDirTmp.z * 0.8
+    ).normalize();
   }
   sunLight.position.copy(_lightDirTmp).multiplyScalar(32);
 

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b3c72"/>
+      <stop offset="60%" stop-color="#e58c5a"/>
+      <stop offset="100%" stop-color="#f2c48d"/>
+    </linearGradient>
+    <linearGradient id="rock" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#b09472"/>
+      <stop offset="55%" stop-color="#7c6652"/>
+      <stop offset="100%" stop-color="#3c3a40"/>
+    </linearGradient>
+    <linearGradient id="falls" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d8f6ff"/>
+      <stop offset="100%" stop-color="#5dbbe0" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+  <!-- Sky backdrop -->
+  <rect width="64" height="64" rx="14" fill="url(#sky)"/>
+  <!-- Low solstice sun -->
+  <circle cx="44" cy="20" r="8" fill="#ffe2a3"/>
+  <!-- Floating rock underside spire -->
+  <path d="M10 33 L54 33 C51 41 42 46 37 54 L33 60 L29 53 C24 46 14 41 10 33 Z" fill="url(#rock)"/>
+  <!-- Grass cap -->
+  <path d="M9 33 C11 28 21 26 32 26 C43 26 53 28 55 33 C45 36 19 36 9 33 Z" fill="#5da03c"/>
+  <!-- Tiny waterfall plunging off rim -->
+  <path d="M20.5 33 Q22.5 31.5 24.5 33 L24.2 58 L20.8 58 Z" fill="url(#falls)"/>
+  <!-- Little tree canopies (blossom & gold) -->
+  <circle cx="38" cy="25" r="5.5" fill="#f3a691"/>
+  <circle cx="44.5" cy="26.5" r="4.5" fill="#e67e22"/>
+  <circle cx="18" cy="25.5" r="4.5" fill="#3f7c2b"/>
+  <!-- Tiny windmill silhouette with crisp X sails -->
+  <path d="M29.2 29.5 L31 20.5 L34 20.5 L35.8 29.5 Z" fill="#f7efe1"/>
+  <path d="M27.2 21 L32.5 16 L37.8 21 Z" fill="#9c4532"/>
+  <g stroke="#fff8ea" stroke-width="2" stroke-linecap="round">
+    <line x1="25.5" y1="14.5" x2="39.5" y2="28.5"/>
+    <line x1="39.5" y1="14.5" x2="25.5" y2="28.5"/>
+  </g>
+  <circle cx="32.5" cy="21.5" r="1.4" fill="#5e3a24"/>
+</svg>

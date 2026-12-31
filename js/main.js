@@ -1388,7 +1388,9 @@ renderer.setAnimationLoop((now) => {
   }
 
   // Atmospheric particles, mist, birds, smoke, fish, butterflies, weather, splash rings, sunbeams
-  fx.update(dt, elapsed, windStrength, sharedUniforms.uSunDir.value, sharedUniforms.uNightFactor.value, weatherState);
+  _camDesiredL.copy(camera.position);
+  islandRoot.worldToLocal(_camDesiredL);
+  fx.update(dt, elapsed, windStrength, sharedUniforms.uSunDir.value, sharedUniforms.uNightFactor.value, weatherState, _camDesiredL);
 
   // Elemental Physics & Chemistry simulation (Fire · Water · Air · Stone · Flora at 12 Hz)
   elements.update(dt, elapsed, windStrength, weatherState);

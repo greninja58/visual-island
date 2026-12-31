@@ -5,6 +5,7 @@ import {
   streamCenterX,
   streamHalfWidth,
   getMainIslandRadiusAt,
+  sampleMainTopHeight,
   northRadiusAt,
   sampleNorthTopHeight,
   WATER_LEVEL,
@@ -888,18 +889,161 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
   const beamMotePoints = new THREE.Points(beamMoteGeo, beamMoteMat);
   group.add(beamMotePoints);
 
-  // 7b. Lightweight Season Particle Pools: Rain, Snowflakes, Typhoon Dust & Flying Leaves
-  const RAIN_COUNT = 520;
-  const rainPos = new Float32Array(RAIN_COUNT * 6); // line segments for crisp rain streaks
-  const rainSeed = [];
-  for (let i = 0; i < RAIN_COUNT; i++) {
-    rainSeed.push({ x: (rng() - 0.5) * 76, y: rng() * 34 - 4, z: (rng() - 0.5) * 68, sp: 18 + rng() * 10 });
+  // 7b. GPU-Driven Layered Volumetric Rain Curtain (zero CPU loop! 1 draw call, tapered glowing tails, camera-wrapped!)
+  function createRainSheet(count, boxW, boxH, dropW, dropLen, speedMin, speedVar, alphaMul) {
+    const baseQuad = new THREE.PlaneGeometry(dropW, dropLen);
+    const geo = new THREE.InstancedBufferGeometry();
+    geo.index = baseQuad.index;
+    geo.attributes.position = baseQuad.attributes.position;
+    geo.attributes.uv = baseQuad.attributes.uv;
+    baseQuad.dispose();
+    const seeds = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      seeds[i * 4] = rng() * boxW;
+      seeds[i * 4 + 1] = rng() * boxH;
+      seeds[i * 4 + 2] = rng() * boxW;
+      seeds[i * 4 + 3] = speedMin + rng() * speedVar;
+    }
+    geo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seeds, 4));
+    geo.instanceCount = count;
+
+    const mat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uSunColor: sharedUniforms.uSunColor,
+        uHorizonColor: sharedUniforms.uHorizonColor,
+        uNightFactor: sharedUniforms.uNightFactor,
+        uRainIntensity: { value: 0.0 },
+        uSlant: { value: 0.25 },
+        uCamLocal: { value: new THREE.Vector3() },
+        uBox: { value: new THREE.Vector3(boxW, boxH, boxW) },
+        uAlphaMul: { value: alphaMul },
+      },
+      vertexShader: /* glsl */ `
+        attribute vec4 aSeed;
+        uniform float uTime;
+        uniform float uSlant;
+        uniform vec3 uCamLocal;
+        uniform vec3 uBox;
+        varying vec2 vUv;
+        varying float vDepthFade;
+
+        void main() {
+          vUv = uv;
+          vec3 p = aSeed.xyz;
+          float fall = uTime * aSeed.w;
+          p.y -= fall;
+          p.x += fall * uSlant;
+
+          // Wrap seamlessly around camera XZ and world Y so rain is lush at ANY zoom!
+          vec3 rel = p - vec3(uCamLocal.x, 4.0, uCamLocal.z);
+          vec3 halfB = uBox * 0.5;
+          rel.x = mod(rel.x + halfB.x, uBox.x) - halfB.x;
+          rel.y = mod(rel.y + halfB.y, uBox.y) - halfB.y;
+          rel.z = mod(rel.z + halfB.z, uBox.z) - halfB.z;
+          vec3 center = rel + vec3(uCamLocal.x, 4.0, uCamLocal.z);
+
+          // Billboard horizontally toward camera while pitching streak accurately along fall+wind vector!
+          vec3 velDir = normalize(vec3(uSlant, -1.0, 0.0));
+          vec3 toCam = normalize(cameraPosition - (modelMatrix * vec4(center, 1.0)).xyz);
+          vec3 right = normalize(cross(velDir, toCam) + vec3(1e-4, 0.0, 0.0));
+          vec3 up = -velDir;
+          vec3 worldOffset = right * position.x + up * position.y;
+
+          vec4 mv = modelViewMatrix * vec4(center + worldOffset, 1.0);
+          float dist = -mv.z;
+          vDepthFade = smoothstep(0.6, 3.2, dist) * smoothstep(halfB.x * 1.15, halfB.x * 0.35, dist);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uSunColor;
+        uniform vec3 uHorizonColor;
+        uniform float uNightFactor;
+        uniform float uRainIntensity;
+        uniform float uAlphaMul;
+        varying vec2 vUv;
+        varying float vDepthFade;
+
+        void main() {
+          // Soft tapered droplet profile: feathered tail at top (v=1), crisp bright droplet tip at bottom (v=0)
+          float across = 1.0 - abs(vUv.x * 2.0 - 1.0);
+          across = pow(clamp(across, 0.0, 1.0), 1.6);
+          float along = smoothstep(0.0, 0.12, vUv.y) * smoothstep(1.0, 0.18, vUv.y);
+          float tipSpark = smoothstep(0.32, 0.05, vUv.y) * 0.45;
+          float a = across * (along + tipSpark * across) * vDepthFade * uRainIntensity * uAlphaMul;
+          if (a < 0.004) discard;
+          vec3 col = mix(vec3(0.76, 0.87, 0.96), mix(uHorizonColor, uSunColor, 0.35), 0.38);
+          col *= mix(1.05, 0.72, uNightFactor);
+          gl_FragColor = vec4(col, clamp(a, 0.0, 0.72));
+        }
+      `,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.frustumCulled = false;
+    return { mesh, mat };
   }
-  const rainGeo = new THREE.BufferGeometry();
-  rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
-  const rainMat = new THREE.LineBasicMaterial({ color: 0xc2dced, transparent: true, opacity: 0.0, depthWrite: false });
-  const rainLines = new THREE.LineSegments(rainGeo, rainMat);
-  group.add(rainLines);
+  const rainNear = createRainSheet(680, 26, 26, 0.032, 1.38, 22, 10, 0.44);
+  const rainWide = createRainSheet(980, 68, 34, 0.052, 2.05, 19, 11, 0.30);
+  group.add(rainNear.mesh);
+  group.add(rainWide.mesh);
+
+  // Ground & pond rain-impact splash crowns (110 instanced soft popping rings across terrain & water!)
+  const SPLASH_GROUND_COUNT = 110;
+  const gSplashGeo = new THREE.RingGeometry(0.08, 0.22, 12);
+  gSplashGeo.rotateX(-Math.PI * 0.5);
+  const gSplashMat = new THREE.MeshBasicMaterial({
+    color: 0xdff0fa,
+    transparent: true,
+    opacity: 0.38,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -2,
+  });
+  const gSplashInst = new THREE.InstancedMesh(gSplashGeo, gSplashMat, SPLASH_GROUND_COUNT);
+  gSplashInst.frustumCulled = false;
+  const gSplashMeta = [];
+  for (let i = 0; i < SPLASH_GROUND_COUNT; i++) {
+    const a = rng() * Math.PI * 2;
+    const rad = Math.sqrt(rng()) * getMainIslandRadiusAt(a) * 0.92;
+    const sx = Math.cos(a) * rad;
+    const sz = Math.sin(a) * rad;
+    const gy = Math.max(WATER_LEVEL + 0.03, sampleMainTopHeight(sx, sz) + 0.04);
+    gSplashMeta.push({ x: sx, y: gy, z: sz, ph: rng(), sp: 1.8 + rng() * 1.6, sc: 0.65 + rng() * 0.75 });
+  }
+  const _gsMat = new THREE.Matrix4();
+  const _gsPos = new THREE.Vector3();
+  const _gsQ = new THREE.Quaternion();
+  const _gsS = new THREE.Vector3();
+  group.add(gSplashInst);
+
+  // Low drifting Monsoon rain-mist wisps skimming across cliff rims & meadow
+  const RMIST_COUNT = 34;
+  const rMistPos = new Float32Array(RMIST_COUNT * 3);
+  const rMistSeed = [];
+  for (let i = 0; i < RMIST_COUNT; i++) {
+    const mx = (rng() - 0.5) * 66;
+    const my = 1.6 + rng() * 5.2;
+    const mz = (rng() - 0.5) * 52;
+    rMistSeed.push({ x: mx, y: my, z: mz, sp: 1.8 + rng() * 2.2, ph: rng() * Math.PI * 2 });
+    rMistPos[i * 3] = mx; rMistPos[i * 3 + 1] = my; rMistPos[i * 3 + 2] = mz;
+  }
+  const rMistGeo = new THREE.BufferGeometry();
+  rMistGeo.setAttribute('position', new THREE.BufferAttribute(rMistPos, 3));
+  const rMistMat = new THREE.PointsMaterial({
+    map: softTex,
+    size: 8.5,
+    color: 0xbcd0df,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const rMistPoints = new THREE.Points(rMistGeo, rMistMat);
+  group.add(rMistPoints);
 
   const SNOW_COUNT = 420;
   const snowPos = new Float32Array(SNOW_COUNT * 3);
@@ -947,7 +1091,7 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
   const _sunNorm = new THREE.Vector3();
   const _beamQ = new THREE.Quaternion();
 
-  function update(dt, elapsed, wind, sunDir, nightFactor, weather = {}) {
+  function update(dt, elapsed, wind, sunDir, nightFactor, weather = {}, camLocalPos = null) {
     const rainAmt = weather.rain ?? 0;
     const snowAmt = weather.snow ?? 0;
     const stormAmt = weather.storm ?? 0;
@@ -1102,24 +1246,47 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
       u.rw.rotation.z = -flap;
     }
 
-    // Update Rain streaks (Monsoon + Typhoon)
-    const rIntensity = Math.min(1, rainAmt + stormAmt * 0.75);
-    rainLines.visible = rIntensity > 0.03;
-    if (rainLines.visible) {
-      rainMat.opacity = rIntensity * 0.42;
-      const rp = rainGeo.attributes.position.array;
-      const slant = 0.8 + wind * 1.4 + stormAmt * 3.2;
-      for (let i = 0; i < RAIN_COUNT; i++) {
-        const s = rainSeed[i];
-        s.y -= s.sp * dt;
-        s.x += slant * dt * 2.2;
-        if (s.y < -6) { s.y = 30; s.x = (Math.sin(i * 12.7 + elapsed) * 0.5) * 76; }
-        if (s.x > 38) s.x -= 76;
-        const j = i * 6;
-        rp[j] = s.x; rp[j + 1] = s.y; rp[j + 2] = s.z;
-        rp[j + 3] = s.x - slant * 0.25; rp[j + 4] = s.y + 1.35; rp[j + 5] = s.z;
+    // Update GPU-driven layered volumetric rain curtain + ground splash crowns + drifting monsoon mist
+    const rIntensity = Math.min(1, rainAmt + stormAmt * 0.78);
+    rainNear.mesh.visible = rIntensity > 0.025;
+    rainWide.mesh.visible = rIntensity > 0.025;
+    gSplashInst.visible = rIntensity > 0.04;
+    rMistPoints.visible = rIntensity > 0.04;
+    if (rainNear.mesh.visible) {
+      const slant = 0.08 + wind * 0.14 + stormAmt * 0.28;
+      rainNear.mat.uniforms.uRainIntensity.value = rIntensity;
+      rainWide.mat.uniforms.uRainIntensity.value = rIntensity;
+      rainNear.mat.uniforms.uSlant.value = slant;
+      rainWide.mat.uniforms.uSlant.value = slant;
+      if (camLocalPos) {
+        rainNear.mat.uniforms.uCamLocal.value.copy(camLocalPos);
+        rainWide.mat.uniforms.uCamLocal.value.copy(camLocalPos);
       }
-      rainGeo.attributes.position.needsUpdate = true;
+      // Ground & pond splash crowns popping dynamically across terrain
+      gSplashMat.opacity = rIntensity * 0.36;
+      for (let i = 0; i < SPLASH_GROUND_COUNT; i++) {
+        const m = gSplashMeta[i];
+        const cyc = (elapsed * m.sp + m.ph) % 1.0;
+        const rad = cyc * m.sc * 1.45;
+        const sVis = cyc < 0.78 ? rad * (1.0 - cyc * 0.3) : 0.0;
+        _gsPos.set(m.x, m.y, m.z);
+        _gsS.set(sVis, 1, sVis);
+        _gsMat.compose(_gsPos, _gsQ, _gsS);
+        gSplashInst.setMatrixAt(i, _gsMat);
+      }
+      gSplashInst.instanceMatrix.needsUpdate = true;
+      // Low monsoon mist skimming gently downwind across meadow & cliff rim
+      rMistMat.opacity = rIntensity * 0.085;
+      const rmp = rMistGeo.attributes.position.array;
+      for (let i = 0; i < RMIST_COUNT; i++) {
+        const s = rMistSeed[i];
+        s.x += (s.sp + wind * 1.8) * dt;
+        if (s.x > 34) s.x = -34;
+        rmp[i * 3] = s.x;
+        rmp[i * 3 + 1] = s.y + Math.sin(elapsed * 0.55 + s.ph) * 0.35;
+        rmp[i * 3 + 2] = s.z;
+      }
+      rMistGeo.attributes.position.needsUpdate = true;
     }
 
     // Update drifting Snowflakes (Winter)

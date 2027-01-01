@@ -554,13 +554,63 @@ export function createAnimalSystem({
     const cands = bridgeTables.filter((b) => b.fromIsland === curIsland || b.toIsland === curIsland);
     if (!cands.length) return null;
     const b = cands[Math.floor(rng() * cands.length)];
-    const goForward = b.fromIsland === curIsland && (b.toIsland !== curIsland || a.pos.x < b.pts[Math.floor(b.N * 0.5)].x);
-    return {
-      bridge: b,
-      goal: goForward
-        ? { x: b.pts[b.N].x + b.tangs[b.N].x * 1.4, z: b.pts[b.N].z + b.tangs[b.N].z * 1.4 }
-        : { x: b.pts[0].x - b.tangs[0].x * 1.4, z: b.pts[0].z - b.tangs[0].z * 1.4 },
-    };
+    const midIdx = Math.floor(b.N * 0.5);
+    const goForward = b.fromIsland === curIsland && (b.toIsland !== curIsland || a.pos.x < b.pts[midIdx].x);
+    // Build ordered waypoint path: approach -> entry -> arch quarter -> center -> arch 3/4 -> exit -> landing
+    const idxs = goForward ? [0, Math.floor(b.N * 0.25), midIdx, Math.floor(b.N * 0.75), b.N] : [b.N, Math.floor(b.N * 0.75), midIdx, Math.floor(b.N * 0.25), 0];
+    const startP = b.pts[idxs[0]], startT = b.tangs[idxs[0]];
+    const endP = b.pts[idxs[idxs.length - 1]], endT = b.tangs[idxs[idxs.length - 1]];
+    const sSign = goForward ? -1 : 1;
+    const eSign = goForward ? 1 : -1;
+    const waypoints = [
+      { x: startP.x + startT.x * sSign * 2.1, z: startP.z + startT.z * sSign * 2.1, isBridge: true },
+      ...idxs.map((k) => ({ x: b.pts[k].x, z: b.pts[k].z, isBridge: true })),
+      { x: endP.x + endT.x * eSign * 2.6, z: endP.z + endT.z * eSign * 2.6, isBridge: false },
+    ];
+    return { bridge: b, goal: waypoints[waypoints.length - 1], waypoints };
+  }
+
+  // Clamp/push any candidate point out of water, windmill tower, boulders & cliff rim
+  function sanitizeGoal(wx, wz, info, side, animalR = 0.72, allowWater = false) {
+    const p = { x: wx, z: wz };
+    const relX = p.x - info.offset.x, relZ = p.z - info.offset.z;
+    const rad = Math.hypot(relX, relZ);
+    const maxR = info.radiusAt(Math.atan2(relZ, relX)) - info.safePad - 0.8;
+    if (rad > maxR && rad > 0.001) {
+      p.x = info.offset.x + (relX / rad) * maxR;
+      p.z = info.offset.z + (relZ / rad) * maxR;
+    }
+    if (info.offset.lengthSq() < 0.1) {
+      if (!allowWater && isInMainWater(p.x, p.z)) {
+        const cx = streamCenterX(p.z);
+        const hw = streamHalfWidth(p.z) * 1.25 + 0.6;
+        const s = side || (p.x >= cx ? 1 : -1);
+        p.x = cx + s * hw;
+      }
+      const pdx = p.x - PAVILION_POS.x, pdz = p.z - PAVILION_POS.z;
+      const pMin = 3.9 + animalR;
+      const pd = Math.hypot(pdx, pdz);
+      if (pd < pMin) {
+        const nx = pd > 0.01 ? pdx / pd : 1, nz = pd > 0.01 ? pdz / pd : 0;
+        p.x = PAVILION_POS.x + nx * pMin;
+        p.z = PAVILION_POS.z + nz * pMin;
+      }
+    }
+    const tmp = new THREE.Vector3(p.x, 0, p.z);
+    pushOutOfObstacles(tmp, animalR + 0.15);
+    return { x: tmp.x, z: tmp.z };
+  }
+
+  // 12-slot Context Steering ring (Andrew Fray GDC method — zero deadlocks, zero flip-flopping!)
+  const CTX_N = 12;
+  const CTX_DX = new Float32Array(CTX_N);
+  const CTX_DZ = new Float32Array(CTX_N);
+  const _ctxInt = new Float32Array(CTX_N);
+  const _ctxDan = new Float32Array(CTX_N);
+  for (let k = 0; k < CTX_N; k++) {
+    const ang = (k / CTX_N) * Math.PI * 2;
+    CTX_DX[k] = Math.sin(ang);
+    CTX_DZ[k] = Math.cos(ang);
   }
 
   // Fast dry-land & obstacle collision helpers (keeps EVERY animal strictly dry and out of trees/boulders/pillars!)
@@ -1484,67 +1534,70 @@ export function createAnimalSystem({
         const awayX = a.pos.x - nearestFire.x;
         const awayZ = a.pos.z - nearestFire.z;
         const len = Math.max(0.1, Math.hypot(awayX, awayZ));
-        a.goal.x = a.pos.x + (awayX / len) * 9.0;
-        a.goal.z = a.pos.z + (awayZ / len) * 9.0;
+        a.waypoints = null;
+        a.goal = sanitizeGoal(a.pos.x + (awayX / len) * 9.0, a.pos.z + (awayZ / len) * 9.0, a.info, a.side, a.colRadius ?? 0.65);
       } else if (a.state === 'flee_fire' && a.stateTimer <= 0) {
         a.state = 'wander';
-        a.goal = pickLandGoal(a.info, a.side);
-        a.stateTimer = 4 + rng() * 5;
+        a.waypoints = null;
+        a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + 0.35);
+        a.stateTimer = 6 + rng() * 6;
       } else if (isTyphoon) {
         // TYPHOON: extreme wind & driving rain — NO sleeping anywhere!
-        // Strongly prefer solid sheds (Gazebo / Windmill eave) over swaying trees, and crouch bracing the gusts!
         const hasSolid = a.shelterKind === 'gazebo' || a.shelterKind === 'shed';
         const wantsSolid = a.info.offset.lengthSq() < 0.1 || a.info.offset.distanceTo(gazeboShelter.islandOffset) < 1.0;
         if (a.sheltered && (hasSolid || !wantsSolid)) {
           if (a.state !== 'huddle_storm') {
             a.state = 'huddle_storm';
-            a.stateTimer = 6.0;
+            a.stateTimer = 6.5;
+            a.waypoints = null;
           }
         } else if (a.state !== 'seek_shelter') {
           const spot = findNearestShelterSpot(a, fires, { preferSolidShed: true });
           if (spot) {
             a.state = 'seek_shelter';
-            a.goal = { x: spot.x, z: spot.z };
-            a.stateTimer = 10.0;
+            a.waypoints = null;
+            a.goal = sanitizeGoal(spot.x, spot.z, a.info, a.side, a.colRadius ?? 0.65);
+            a.stateTimer = 11.0;
           } else {
             a.state = 'huddle_storm';
-            a.stateTimer = 5.0;
+            a.stateTimer = 5.5;
           }
         }
       } else if (isRainy && !a.sheltered) {
-        // MONSOON RAIN: never sleep/lounge soaked in the open — trot briskly to dry cover!
         if (a.state !== 'seek_shelter') {
           const spot = findNearestShelterSpot(a, fires);
           if (spot) {
             a.state = 'seek_shelter';
-            a.goal = { x: spot.x, z: spot.z };
-            a.stateTimer = 10.0;
+            a.waypoints = null;
+            a.goal = sanitizeGoal(spot.x, spot.z, a.info, a.side, a.colRadius ?? 0.65);
+            a.stateTimer = 11.0;
           } else if (a.state === 'sleep') {
             a.state = 'wander';
-            a.stateTimer = 2.0;
+            a.stateTimer = 3.0;
           }
         }
       } else if (isRainy && a.sheltered && a.state !== 'shelter_rest' && a.state !== 'sleep') {
         a.state = (a.energy < 0.45 || nightFactor > 0.45 || rng() < 0.42) ? 'sleep' : 'shelter_rest';
-        a.stateTimer = 8.0 + rng() * 6.0;
+        a.waypoints = null;
+        a.stateTimer = 9.0 + rng() * 6.0;
       } else if (isSnowy && a.state === 'sleep' && !a.sheltered && !nearWarmFire) {
-        // WINTER SNOW: animals happily play & dig in gentle snow, BUT never sleep exposed on bare open ground!
-        // Head toward the warm campfire (main island) or thick cover (tree/gazebo) to nap warmly!
         if (campfirePos && a.info.offset.lengthSq() < 0.1) {
           a.state = 'visit_campfire';
+          a.waypoints = null;
           const cAng = rng() * Math.PI * 2;
-          a.goal = { x: campfirePos.x + Math.cos(cAng) * 3.6, z: campfirePos.z + Math.sin(cAng) * 3.6 };
-          a.stateTimer = 8.0;
+          a.goal = sanitizeGoal(campfirePos.x + Math.cos(cAng) * 3.8, campfirePos.z + Math.sin(cAng) * 3.8, a.info, a.side, a.colRadius ?? 0.65);
+          a.stateTimer = 9.0;
         } else {
           const spot = findNearestShelterSpot(a, fires);
-          if (spot) { a.state = 'seek_shelter'; a.goal = { x: spot.x, z: spot.z }; a.stateTimer = 10.0; }
-          else { a.state = 'wander'; a.stateTimer = 4.0; }
+          if (spot) { a.state = 'seek_shelter'; a.waypoints = null; a.goal = sanitizeGoal(spot.x, spot.z, a.info, a.side, a.colRadius ?? 0.65); a.stateTimer = 11.0; }
+          else { a.state = 'wander'; a.stateTimer = 5.0; }
         }
       } else if (!isRainy && !isTyphoon && (a.state === 'shelter_rest' || a.state === 'huddle_storm') && a.stateTimer <= 0) {
         a.state = 'wander';
-        a.goal = pickLandGoal(a.info, a.side, true, a.colRadius ?? 0.65);
-        a.stateTimer = 5.0 + rng() * 5.0;
-      } else if (a.stateTimer <= 0) {
+        a.waypoints = null;
+        a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + 0.35);
+        a.stateTimer = 7.0 + rng() * 6.0;
+      } else if (a.stateTimer <= 0 && !(a.state === 'cross_bridge' && a.waypoints && a.waypoints.length > 0)) {
         if (isRainy && a.sheltered) {
           a.state = (a.energy < 0.5 || nightFactor > 0.45 || rng() < 0.55) ? 'sleep' : 'shelter_rest';
           a.stateTimer = 7.0 + rng() * 6.0;
@@ -1631,39 +1684,62 @@ export function createAnimalSystem({
           a.stateTimer = 5.5;
         } else if (r < 0.28 && prevState !== 'sniff') {
           a.state = 'sniff';
-          a.goal = { x: a.pos.x + (rng() - 0.5) * 4.5, z: a.pos.z + (rng() - 0.5) * 4.5 };
-          a.stateTimer = 3.8 + rng() * 2.8;
+          a.waypoints = null;
+          a.goal = sanitizeGoal(a.pos.x + (rng() - 0.5) * 6.0, a.pos.z + (rng() - 0.5) * 6.0, a.info, a.side, a.colRadius ?? 0.65);
+          a.stateTimer = 4.2 + rng() * 3.0;
         } else if (r < 0.44 && prevState !== 'sit' && prevState !== 'sleep') {
           a.state = 'sit';
-          a.stateTimer = 4.8 + rng() * 4.5;
+          a.waypoints = null;
+          a.stateTimer = 5.5 + rng() * 5.0;
         } else if (r < 0.58 && a.species === 'fox' && prevState !== 'dig') {
           a.state = 'dig';
-          a.stateTimer = 3.0 + rng() * 2.2;
+          a.waypoints = null;
+          a.stateTimer = 3.2 + rng() * 2.4;
         } else if (r < 0.72 && prevState !== 'survey_graze') {
           a.state = 'survey_graze';
-          a.stateTimer = 3.5 + rng() * 3.5;
-        } else if (bridgeTables.length > 0 && r < 0.86 && prevState !== 'cross_bridge') {
+          a.waypoints = null;
+          a.stateTimer = 4.5 + rng() * 4.0;
+        } else if (bridgeTables.length > 0 && r < 0.84 && prevState !== 'cross_bridge') {
           const cross = pickBridgeCrossingFor(a);
           if (cross) {
             a.state = 'cross_bridge';
-            a.goal = cross.goal;
-            a.stateTimer = 14.0;
+            a.waypoints = cross.waypoints;
+            a.goal = cross.waypoints[0];
+            a.stateTimer = 22.0;
           } else {
             a.state = 'wander';
-            a.goal = pickLandGoal(a.info, a.side);
-            a.stateTimer = 6.0 + rng() * 6.0;
+            a.waypoints = null;
+            a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + 0.35);
+            a.stateTimer = 7.5 + rng() * 6.0;
           }
         } else {
           a.state = 'wander';
-          a.goal = pickLandGoal(a.info, a.side);
-          a.stateTimer = 6.0 + rng() * 6.0;
+          a.waypoints = null;
+          a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + 0.35);
+          a.stateTimer = 7.5 + rng() * 6.0;
         }
         }
       }
 
-      // Compute steering velocity & clip state
+      // Advance ordered bridge waypoint queue cleanly so animals walk down bridge centerlines!
+      if (a.waypoints && a.waypoints.length > 0) {
+        const curWp = a.waypoints[0];
+        if (Math.hypot(curWp.x - a.pos.x, curWp.z - a.pos.z) < (curWp.isBridge ? 1.4 : 1.15)) {
+          a.waypoints.shift();
+        }
+        if (a.waypoints.length > 0) {
+          a.goal = a.waypoints[0];
+        } else if (a.state === 'cross_bridge') {
+          a.state = 'wander';
+          a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + 0.35);
+          a.stateTimer = 7.0 + rng() * 5.0;
+        }
+      }
+
+      // Compute steering velocity with smooth Arrive deceleration (#3 Seek/Arrive!)
       _toGoal.set(a.goal.x - a.pos.x, 0, a.goal.z - a.pos.z);
       const distGoal = _toGoal.length();
+      const hasMoreWaypoints = Boolean(a.waypoints && a.waypoints.length > 1);
 
       let targetSpd = 0;
       const stationary = a.state === 'survey_graze' || a.state === 'drink' || a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest' || a.state === 'huddle_storm' || a.state === 'sleep' || a.state === 'dig';
@@ -1673,117 +1749,157 @@ export function createAnimalSystem({
           a.thirst = Math.max(0, a.thirst - dt * 0.25);
           if (a.thirst <= 0.05) a.stateTimer = 0;
         }
-      } else if (distGoal < 0.95) {
+      } else if (!hasMoreWaypoints && distGoal < 0.95) {
         if (a.state === 'seek_water') {
           a.state = 'drink';
-          a.stateTimer = 3.8;
+          a.stateTimer = 4.2;
         } else if (a.state === 'seek_shelter') {
           if (isTyphoon) {
             a.state = 'huddle_storm';
-            a.stateTimer = 7.0;
+            a.stateTimer = 7.5;
           } else if (isHotSun) {
             a.state = (a.energy < 0.5 || rng() < 0.4) ? 'sleep' : 'shade_rest';
-            a.stateTimer = 8.0 + rng() * 6.0;
+            a.stateTimer = 8.5 + rng() * 6.0;
           } else {
             a.state = (a.energy < 0.5 || nightFactor > 0.45 || rng() < 0.45) ? 'sleep' : 'shelter_rest';
-            a.stateTimer = 8.0 + rng() * 6.0;
+            a.stateTimer = 8.5 + rng() * 6.0;
           }
         } else if (a.state === 'visit_campfire') {
           a.state = (!isTyphoon && rng() < 0.65) ? 'sleep' : 'sit';
-          a.stateTimer = 7.5 + rng() * 5.0;
+          a.stateTimer = 8.0 + rng() * 5.0;
         } else if (a.state === 'greet_animal') {
           a.state = 'sniff';
-          a.stateTimer = 2.8;
+          a.stateTimer = 3.2;
         } else {
           a.stateTimer = 0;
         }
         targetSpd = 0;
       } else {
-        targetSpd = a.state === 'flee_fire'
-          ? (a.species === 'horse' ? 5.6 : 4.4)
+        const baseSpd = a.state === 'flee_fire'
+          ? (a.species === 'horse' ? 5.4 : 4.2)
           : a.state === 'seek_shelter'
-            ? (isTyphoon ? (a.species === 'horse' ? 5.2 : 4.2) : (a.species === 'horse' ? 3.8 : 3.2))
-          : a.state === 'storm_run'
-            ? 5.0
-            : a.state === 'play_prop'
-              ? 3.1
-              : a.state === 'sniff'
-                ? 0.62
-                : (a.species === 'horse' ? 3.2 : 1.75);
+            ? (isTyphoon ? (a.species === 'horse' ? 4.8 : 3.8) : (a.species === 'horse' ? 3.5 : 2.9))
+            : a.state === 'cross_bridge'
+              ? (a.species === 'horse' ? 2.15 : 1.7)
+              : a.state === 'storm_run'
+                ? 4.6
+                : a.state === 'play_prop'
+                  ? 2.8
+                  : a.state === 'sniff'
+                    ? 0.65
+                    : (a.species === 'horse' ? 2.25 : 1.65);
+        // Smooth Arrive braking into final goal (no high-speed slamming or overshoot orbiting!)
+        const slowR = a.species === 'horse' ? 3.2 : 2.1;
+        targetSpd = (!hasMoreWaypoints && a.state !== 'flee_fire')
+          ? baseSpd * clamp(distGoal / slowR, 0.28, 1.0)
+          : baseSpd;
       }
 
-      a.speed = THREE.MathUtils.lerp(a.speed, targetSpd, Math.min(1, dt * 4.5));
+      a.speed = THREE.MathUtils.lerp(a.speed, targetSpd, Math.min(1, dt * 3.8));
 
-      if (a.speed > 0.15 && distGoal > 0.2) {
-        const sniffWeave = a.state === 'sniff' ? Math.sin(elapsed * 3.8 + a.phase) * 0.42 : 0;
+      if (a.speed > 0.14 && distGoal > 0.2) {
+        const sniffWeave = a.state === 'sniff' ? Math.sin(elapsed * 3.2 + a.phase) * 0.28 : 0;
         const gxNorm = _toGoal.x / Math.max(0.01, distGoal);
         const gzNorm = _toGoal.z / Math.max(0.01, distGoal);
+        const curFx = Math.sin(a.heading), curFz = Math.cos(a.heading);
+        const isMain = a.info.offset.lengthSq() < 0.1;
+        const nearR = (a.colRadius ?? 0.65) + 0.75;
+        const farR = (a.colRadius ?? 0.65) + (a.species === 'horse' ? 2.4 : 1.75);
+        const onBridgeWp = Boolean(a.goal?.isBridge && queryBridgeAt(a.pos.x, a.pos.z, 1.1));
 
-        // Tangential + radial obstacle avoidance (steers AROUND boulders/trees/pillars instead of stalling or spinning in circles!)
-        let avoidX = 0, avoidZ = 0;
-        const sensorR = (a.colRadius ?? 0.65) + (a.species === 'horse' ? 1.35 : 0.95);
-        for (let oi = 0; oi < solidObstacles.length; oi++) {
-          const ob = solidObstacles[oi];
-          const dx = a.pos.x - ob.pos.x;
-          const dz = a.pos.z - ob.pos.z;
-          const reach = (ob.radius ?? 0.5) + sensorR;
-          const dSq = dx * dx + dz * dz;
-          if (dSq < reach * reach && dSq > 0.0001) {
-            const d = Math.sqrt(dSq);
-            const nxO = dx / d, nzO = dz / d;
-            const w = (reach - d) / reach;
-            // Choose consistent left/right flank tangent around the obstacle relative to goal!
-            const cross = (-nxO) * gzNorm - (-nzO) * gxNorm;
-            const sideSign = cross >= 0 ? 1 : -1;
-            const tx = -nzO * sideSign;
-            const tz =  nxO * sideSign;
-            avoidX += (nxO * 0.85 + tx * 2.15) * w * 2.2;
-            avoidZ += (nzO * 0.85 + tz * 2.15) * w * 2.2;
+        // 12-direction Context Steering Map: scores every direction for interest vs. danger (zero deadlocks/oscillation!)
+        let bestIdx = 0;
+        let bestScore = -999;
+        for (let k = 0; k < CTX_N; k++) {
+          const dx = CTX_DX[k], dz = CTX_DZ[k];
+          // Interest: seek goal + gentle forward momentum + tiny sticky tie-breaker to prevent flip-flopping
+          let intr = Math.max(0, dx * gxNorm + dz * gzNorm) + Math.max(0, dx * curFx + dz * curFz) * 0.28;
+          if (a.steerBiasDir) {
+            const crossCur = curFx * dz - curFz * dx;
+            if (Math.sign(crossCur) === a.steerBiasDir) intr += 0.08;
           }
-        }
-        // Animal-to-animal soft separation steering
-        for (let j = 0; j < animals.length; j++) {
-          if (j === i || animals[j].species === 'duck') continue;
-          const o = animals[j];
-          const dx = a.pos.x - o.pos.x;
-          const dz = a.pos.z - o.pos.z;
-          const sepR = (a.colRadius ?? 0.6) + (o.colRadius ?? 0.6) + 0.65;
-          const dSq = dx * dx + dz * dz;
-          if (dSq < sepR * sepR && dSq > 0.0001) {
-            const d = Math.sqrt(dSq);
-            const w = (sepR - d) / sepR;
-            avoidX += (dx / d) * w * 2.0;
-            avoidZ += (dz / d) * w * 2.0;
-          }
-        }
-        // Shoreline avoidance sensor (steers away before paws ever touch pond water!)
-        if (a.info.offset.lengthSq() < 0.1 && a.pos.z > STREAM_START_Z) {
-          const cx = streamCenterX(a.pos.z);
-          const hw = streamHalfWidth(a.pos.z) * 1.18 + 0.35;
-          const dxW = a.pos.x - cx;
-          if (Math.abs(dxW) < hw + 1.4 && a.state !== 'seek_water') {
-            const wSide = Math.abs(dxW) > 0.05 ? Math.sign(dxW) : (a.side || 1);
-            avoidX += wSide * Math.max(0, (hw + 1.4 - Math.abs(dxW))) * 2.6;
-          }
-        }
 
-        const dirX = gxNorm + avoidX;
-        const dirZ = gzNorm + avoidZ;
-        const wantYaw = Math.atan2(dirX, dirZ) + sniffWeave;
+          let dan = 0;
+          const p1x = a.pos.x + dx * nearR, p1z = a.pos.z + dz * nearR;
+          const p2x = a.pos.x + dx * farR,  p2z = a.pos.z + dz * farR;
+
+          // On an active bridge deck, steer gently along the centerline instead of dodging bridge railings!
+          if (!onBridgeWp) {
+            // 1. Solid obstacles (boulders, trunks, pillars)
+            for (let oi = 0; oi < solidObstacles.length; oi++) {
+              const ob = solidObstacles[oi];
+              const reach = (ob.radius ?? 0.5) + (a.colRadius ?? 0.65) + 0.28;
+              const rSq = reach * reach;
+              const d1 = (p1x - ob.pos.x) ** 2 + (p1z - ob.pos.z) ** 2;
+              if (d1 < rSq) { dan = Math.max(dan, 1.35); break; }
+              const d2 = (p2x - ob.pos.x) ** 2 + (p2z - ob.pos.z) ** 2;
+              if (d2 < rSq) dan = Math.max(dan, 0.72 * (1 - Math.sqrt(d2) / reach));
+            }
+            // 2. Windmill tower avoidance (never grind into the masonry base!)
+            if (isMain && dan < 1.3) {
+              const wMin = 3.85 + (a.colRadius ?? 0.65);
+              if ((p1x - PAVILION_POS.x) ** 2 + (p1z - PAVILION_POS.z) ** 2 < wMin * wMin) dan = Math.max(dan, 1.45);
+              else if ((p2x - PAVILION_POS.x) ** 2 + (p2z - PAVILION_POS.z) ** 2 < (wMin + 0.9) ** 2) dan = Math.max(dan, 0.78);
+            }
+            // 3. Water channel avoidance (unless thirsty & seeking water bank)
+            if (isMain && a.state !== 'seek_water' && dan < 1.3) {
+              if (isInMainWater(p1x, p1z)) dan = Math.max(dan, 1.4);
+              else if (isInMainWater(p2x, p2z)) dan = Math.max(dan, 0.75);
+            }
+            // 4. Cliff rim / void avoidance (unless entering a bridge!)
+            const r2x = p2x - a.info.offset.x, r2z = p2z - a.info.offset.z;
+            const maxR2 = a.info.radiusAt(Math.atan2(r2z, r2x)) - a.info.safePad;
+            if (Math.hypot(r2x, r2z) > maxR2 && !queryBridgeAt(p2x, p2z, 0.9)) {
+              dan = Math.max(dan, 1.15);
+            }
+          }
+          // 5. Active burning fire avoidance
+          for (let fi = 0; fi < fires.length; fi++) {
+            const fd = Math.hypot(p2x - fires[fi].x, p2z - fires[fi].z);
+            if (fd < 6.5) dan = Math.max(dan, 1.2 * (1 - fd / 6.5));
+          }
+          // 6. Soft animal separation
+          for (let j = 0; j < animals.length; j++) {
+            if (j === i || animals[j].species === 'duck') continue;
+            const o = animals[j];
+            const sepR = (a.colRadius ?? 0.6) + (o.colRadius ?? 0.6) + 0.8;
+            const d1 = Math.hypot(p1x - o.pos.x, p1z - o.pos.z);
+            if (d1 < sepR) dan = Math.max(dan, 0.58 * (1 - d1 / sepR));
+          }
+          _ctxInt[k] = intr;
+          _ctxDan[k] = dan;
+        }
+        // Smooth blend using neighbor scores so steering arcs gracefully around rocks!
+        for (let k = 0; k < CTX_N; k++) {
+          const prevK = (k + CTX_N - 1) % CTX_N;
+          const nextK = (k + 1) % CTX_N;
+          const s = (_ctxInt[k] - _ctxDan[k] * 1.35) * 0.64
+            + (_ctxInt[prevK] - _ctxDan[prevK] * 1.35) * 0.18
+            + (_ctxInt[nextK] - _ctxDan[nextK] * 1.35) * 0.18;
+          if (s > bestScore) { bestScore = s; bestIdx = k; }
+        }
+        const winX = CTX_DX[bestIdx], winZ = CTX_DZ[bestIdx];
+        const wantYaw = Math.atan2(winX, winZ) + sniffWeave;
         let diff = wantYaw - a.heading;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        const turnGain = a.species === 'horse' ? 5.2 : (a.state === 'flee_fire' ? 6.4 : 4.2);
-        const dHeading = diff * Math.min(1, dt * turnGain);
+        if (Math.abs(diff) > 0.25) a.steerBiasDir = Math.sign(diff);
+        else if (Math.abs(diff) < 0.08) a.steerBiasDir = 0;
+
+        const maxTurnRate = (a.species === 'horse' ? 2.6 : a.state === 'flee_fire' ? 5.2 : 3.8);
+        const turnGain = a.species === 'horse' ? 3.8 : (a.state === 'flee_fire' ? 5.8 : 4.2);
+        const dHeading = clamp(diff * Math.min(1, dt * turnGain), -maxTurnRate * dt, maxTurnRate * dt);
         a.heading += dHeading;
         a.turnRate = THREE.MathUtils.lerp(a.turnRate ?? 0, dHeading / Math.max(0.001, dt), Math.min(1, dt * 6));
 
-        const nx = a.pos.x + Math.sin(a.heading) * a.speed * dt;
-        const nz = a.pos.z + Math.cos(a.heading) * a.speed * dt;
+        // Slow slightly during sharp hairpin turns so horses never pivot clumsily sideways!
+        const turnSlow = clamp(1.0 - Math.abs(diff) * 0.34, 0.45, 1.0);
+        const stepSpd = a.speed * turnSlow;
+        const nx = a.pos.x + Math.sin(a.heading) * stepSpd * dt;
+        const nz = a.pos.z + Math.cos(a.heading) * stepSpd * dt;
 
-        // Allow animals crossing a bridge to pass seamlessly beyond the island rim!
-        const hitBridge = queryBridgeAt(nx, nz, 0.55);
-        if (hitBridge || a.state === 'cross_bridge') {
+        // Only bypass island rim clamp when GENUINELY on a bridge corridor!
+        if (queryBridgeAt(nx, nz, 0.72)) {
           a.pos.x = nx;
           a.pos.z = nz;
         } else {
@@ -1798,21 +1914,24 @@ export function createAnimalSystem({
             const clampScale = maxR / rad;
             a.pos.x = a.info.offset.x + relX * clampScale;
             a.pos.z = a.info.offset.z + relZ * clampScale;
-            a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + (a.species === 'horse' ? 0.9 : 0));
+            a.waypoints = null;
+            a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + (a.species === 'horse' ? 0.9 : 0.25));
           }
         }
 
-        // Anti-stuck breakout detector: if trying to move but blocked < 0.35m for 1.4s, pick a fresh wide-open goal!
+        // Calm anti-stuck recovery (2.2s window -> pick clean validated goal, never blind 109° spin!)
         a.stuckTimer = (a.stuckTimer ?? 0) + dt;
-        if (a.stuckTimer >= 1.4) {
+        if (a.stuckTimer >= 2.2) {
           const progressed = Math.hypot(a.pos.x - (a.stuckX ?? a.pos.x), a.pos.z - (a.stuckZ ?? a.pos.z));
           a.stuckX = a.pos.x;
           a.stuckZ = a.pos.z;
           a.stuckTimer = 0;
-          if (progressed < 0.45 && a.state !== 'drink' && a.state !== 'dig') {
-            a.heading += (rng() > 0.5 ? 1 : -1) * 1.9;
-            a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + (a.species === 'horse' ? 1.1 : 0.2));
-            a.stateTimer = 5.0;
+          if (progressed < 0.42 && a.state !== 'drink' && a.state !== 'dig') {
+            a.steerBiasDir = -(a.steerBiasDir || 1);
+            a.waypoints = null;
+            a.goal = pickLandGoal(a.info, a.side, true, (a.colRadius ?? 0.65) + (a.species === 'horse' ? 1.15 : 0.35));
+            if (a.state === 'cross_bridge') a.state = 'wander';
+            a.stateTimer = 6.5;
           }
         }
       } else {

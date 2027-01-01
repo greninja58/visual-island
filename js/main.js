@@ -43,6 +43,38 @@ const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0xdcc29e, 0.0042);
 
 const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.25, 620);
+const BASE_FOV = 46;
+// #12 Diegetic First-Person Explorer Lantern (strictly visible in Walk Mode, ~80 ms lag!)
+const handLantern = new THREE.Group();
+{
+  const ironMat = new THREE.MeshStandardMaterial({ color: 0x2c2724, roughness: 0.55, metalness: 0.72 });
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: 0xffe4ad,
+    emissive: 0xffaa44,
+    emissiveIntensity: 1.55,
+    roughness: 0.18,
+    transparent: true,
+    opacity: 0.92,
+  });
+  const basePlate = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.08, 0.025, 6), ironMat);
+  basePlate.position.y = -0.07;
+  const glassCore = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.052, 0.12, 6), glassMat);
+  const topCap = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.065, 6), ironMat);
+  topCap.position.y = 0.088;
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.032, 0.006, 6, 14), ironMat);
+  ring.position.y = 0.135;
+  const glow = new THREE.PointLight(0xffb45c, 2.2, 10.5, 1.6);
+  glow.position.set(0, 0.0, 0.0);
+  handLantern.add(basePlate, glassCore, topCap, ring, glow);
+  handLantern.userData = { glow, glassMat };
+  // Place on bottom-left so it never sits behind the right-side Controls drawer!
+  handLantern.position.set(-0.34, -0.15, -0.62);
+  handLantern.visible = false;
+  camera.add(handLantern);
+  scene.add(camera);
+}
+let _lanternPrevYaw = 0, _lanternPrevPitch = 0;
+let _lanternLagX = 0, _lanternLagY = 0, _lanternBob = 0;
 camera.position.set(36.0, 18.0, 49.0);
 
 // #9 Give Metal a Sky: custom procedural outdoor Sky + Horizon + Sun + Dark Ground IBL (replaces indoor RoomEnvironment!)
@@ -1509,7 +1541,32 @@ renderer.setAnimationLoop((now) => {
     }
     wasOnGround = physicsWorld.player.onGround;
 
+    // #12 Update swaying brass Walk Mode lantern (~80 ms lag behind camera turns + step bob + landing dip!)
+    handLantern.visible = true;
+    const dyaw = Math.max(-0.4, Math.min(0.4, walkYaw - _lanternPrevYaw));
+    const dpitch = Math.max(-0.4, Math.min(0.4, walkPitch - _lanternPrevPitch));
+    _lanternPrevYaw = walkYaw;
+    _lanternPrevPitch = walkPitch;
+    const lagAlpha = 1 - Math.exp(-rawDt * 12.0); // ~83 ms follow lag
+    _lanternLagX = THREE.MathUtils.lerp(_lanternLagX, -dyaw * 0.85, lagAlpha);
+    _lanternLagY = THREE.MathUtils.lerp(_lanternLagY, dpitch * 0.65, lagAlpha);
+    if (movedStep > 0.005 && physicsWorld.player.onGround) {
+      _lanternBob += movedStep * 2.1;
+    }
+    const dip = physicsWorld.player.landingDip ?? 0;
+    const lBobY = Math.sin(_lanternBob * 2.0) * 0.012;
+    const lBobX = Math.cos(_lanternBob) * 0.010;
+    handLantern.position.set(-0.34 + _lanternLagX * 0.09 + lBobX, -0.15 + _lanternLagY * 0.08 + lBobY - dip * 0.22, -0.62);
+    handLantern.rotation.set(-dip * 0.55 + _lanternLagY * 0.35, 0, -_lanternLagX * 0.85 - lBobX * 1.6);
+    const nf = sharedUniforms.uNightFactor.value;
+    handLantern.userData.glow.intensity = THREE.MathUtils.lerp(0.85, 3.8, nf) + Math.sin(elapsed * 9.5) * 0.14;
+
     camera.lookAt(camera.position.clone().add(lookDir));
+  } else {
+    handLantern.visible = false;
+  }
+  if (walkMode && physicsWorld) {
+    // (handled above)
   } else if (followAnimalName) {
     const fa = wildlife.getAnimalByName(followAnimalName);
     if (fa) {
@@ -1665,7 +1722,8 @@ renderer.setAnimationLoop((now) => {
     if (elemChainTimer === 0) { elemChain = 0; lastElemAction = ''; }
   }
 
-  // #15 Close-up peripheral focus (strictly Animal Follow POV) + #19 velocity-gated radial speed blur (ZERO on idle/slow turns!)
+  // #15 Close-up peripheral focus (strictly Animal Follow POV) + #19 velocity-gated radial speed blur
+  // + #8 Dynamic FOV widening on sprints/swoops + #13 Monsoon/Typhoon lens rain droplets!
   const camVel = rawDt > 0.001 ? camera.position.distanceTo(_prevCamPos) / rawDt : 0;
   _prevCamPos.copy(camera.position);
   const wantSpeedBlur = Math.min(1.0, Math.max(0.0, (camVel - 16.0) / 30.0));
@@ -1673,6 +1731,20 @@ renderer.setAnimationLoop((now) => {
   const wantFocus = followAnimalName && !tourActive ? 0.52 : 0.0;
   lensPass.uniforms.uFocusAmt.value = THREE.MathUtils.lerp(lensPass.uniforms.uFocusAmt.value, wantFocus, 1 - Math.exp(-rawDt * 5.0));
   lensPass.uniforms.uSpeedBlur.value = _lensSpeedSmooth;
+  const rLensTarget = Math.min(1.0, Math.max(0.0, (weatherState.rain + weatherState.storm * 0.85 - 0.18) * 1.15));
+  lensPass.uniforms.uRainLens.value = THREE.MathUtils.lerp(lensPass.uniforms.uRainLens.value, rLensTarget, 1 - Math.exp(-rawDt * 2.5));
+  lensPass.uniforms.uTime.value = elapsed;
+
+  // #8 Dynamic FOV widening (46° -> 55° during fast sprints, leaps, or swoops; zero change when still!)
+  let moveFovSpeed = camVel;
+  if (walkMode && keysPressed.has('shift')) moveFovSpeed = Math.max(moveFovSpeed, 12.0);
+  if (followAnimalName && controlAnimalMode && keysPressed.has('shift')) moveFovSpeed = Math.max(moveFovSpeed, 11.5);
+  const wantFovBoost = Math.min(9.0, Math.max(0.0, (moveFovSpeed - 5.5) * 0.65));
+  const nextFov = THREE.MathUtils.lerp(camera.fov, BASE_FOV + wantFovBoost, 1 - Math.exp(-rawDt * 4.5));
+  if (Math.abs(nextFov - camera.fov) > 0.04) {
+    camera.fov = nextFov;
+    camera.updateProjectionMatrix();
+  }
 
   // #3 Apply exponentially decaying Screen Shake right before rendering (does not affect speed blur or OrbitControls!)
   if (camTrauma > 0.002) {

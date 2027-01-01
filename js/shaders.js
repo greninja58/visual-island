@@ -1593,11 +1593,14 @@ export function createSparkParticleMaterial() {
 // Lightweight combined post-process Lens Pass:
 //   - #15 Blur the Background: subtle distance-weighted peripheral softness during close-up Animal POV
 //   - #19 Blur the Speed: velocity-gated radial edge motion blur (ZERO blur when still or turning slowly!)
+//   - #13 Weather Lens Droplets: soft edge-biased sliding rain beads during Monsoon/Typhoon (zero extra pass!)
 export const CinematicLensShader = {
   uniforms: {
     tDiffuse: { value: null },
     uFocusAmt: { value: 0.0 },
     uSpeedBlur: { value: 0.0 },
+    uRainLens: { value: 0.0 },
+    uTime: { value: 0.0 },
     uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
   },
   vertexShader: /* glsl */ `
@@ -1611,30 +1614,59 @@ export const CinematicLensShader = {
     uniform sampler2D tDiffuse;
     uniform float uFocusAmt;
     uniform float uSpeedBlur;
+    uniform float uRainLens;
+    uniform float uTime;
     uniform vec2 uTexel;
     varying vec2 vUv;
+
+    float lensHash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
 
     void main() {
       vec2 toEdge = vUv - vec2(0.5);
       float dist = length(toEdge * vec2(1.12, 1.0));
 
-      // Fast path when both effects are inactive (essentially zero GPU cost!)
-      if (uFocusAmt < 0.004 && uSpeedBlur < 0.004) {
+      // Fast path when all effects are inactive (essentially zero GPU cost!)
+      if (uFocusAmt < 0.004 && uSpeedBlur < 0.004 && uRainLens < 0.01) {
         gl_FragColor = texture2D(tDiffuse, vUv);
         return;
       }
 
-      vec3 col = texture2D(tDiffuse, vUv).rgb;
+      // #13 Subtle edge-weighted sliding rain beads on camera lens (keeps center clear!)
+      vec2 uv = vUv;
+      float dropSpec = 0.0;
+      if (uRainLens >= 0.01) {
+        float edgeGate = smoothstep(0.18, 0.72, dist) * uRainLens;
+        if (edgeGate > 0.02) {
+          vec2 grid = uv * vec2(11.0, 6.5);
+          vec2 cell = floor(grid);
+          vec2 f = fract(grid) - 0.5;
+          float h = lensHash(cell);
+          float show = step(0.68 - 0.16 * uRainLens, h);
+          float slide = fract(uTime * (0.14 + h * 0.16) + h * 6.0);
+          vec2 center = vec2((lensHash(cell + 7.1) - 0.5) * 0.55, 0.55 - slide * 1.1);
+          vec2 d = (f - center) * vec2(1.0, 0.72);
+          float r = 0.075 + lensHash(cell + 3.4) * 0.045;
+          float ld = length(d);
+          float bead = smoothstep(r, r * 0.25, ld) * show * edgeGate;
+          vec2 refr = (d / max(r, 0.001)) * bead * 0.018;
+          uv = clamp(uv + refr, 0.001, 0.999);
+          dropSpec = smoothstep(0.032, 0.0, length(d - vec2(-r * 0.26, r * 0.28))) * show * edgeGate * 0.22;
+        }
+      }
+
+      vec3 col = texture2D(tDiffuse, uv).rgb;
       float wSum = 1.0;
 
       // #15 Subtle close-up peripheral bokeh softening (leaves center subject razor sharp!)
       float dofMask = smoothstep(0.32, 0.78, dist) * uFocusAmt;
       if (dofMask > 0.01) {
         vec2 r = uTexel * (2.6 * dofMask);
-        col += texture2D(tDiffuse, clamp(vUv + vec2( r.x,  r.y), 0.001, 0.999)).rgb * 0.65;
-        col += texture2D(tDiffuse, clamp(vUv + vec2(-r.x,  r.y), 0.001, 0.999)).rgb * 0.65;
-        col += texture2D(tDiffuse, clamp(vUv + vec2( r.x, -r.y), 0.001, 0.999)).rgb * 0.65;
-        col += texture2D(tDiffuse, clamp(vUv + vec2(-r.x, -r.y), 0.001, 0.999)).rgb * 0.65;
+        col += texture2D(tDiffuse, clamp(uv + vec2( r.x,  r.y), 0.001, 0.999)).rgb * 0.65;
+        col += texture2D(tDiffuse, clamp(uv + vec2(-r.x,  r.y), 0.001, 0.999)).rgb * 0.65;
+        col += texture2D(tDiffuse, clamp(uv + vec2( r.x, -r.y), 0.001, 0.999)).rgb * 0.65;
+        col += texture2D(tDiffuse, clamp(uv + vec2(-r.x, -r.y), 0.001, 0.999)).rgb * 0.65;
         wSum += 2.6;
       }
 
@@ -1642,13 +1674,13 @@ export const CinematicLensShader = {
       float spdMask = smoothstep(0.24, 0.85, dist) * uSpeedBlur;
       if (spdMask > 0.005) {
         vec2 dir = normalize(toEdge + vec2(1e-5)) * (spdMask * 0.011);
-        col += texture2D(tDiffuse, clamp(vUv - dir * 1.0, 0.001, 0.999)).rgb * 0.55;
-        col += texture2D(tDiffuse, clamp(vUv - dir * 2.0, 0.001, 0.999)).rgb * 0.35;
-        col += texture2D(tDiffuse, clamp(vUv - dir * 3.0, 0.001, 0.999)).rgb * 0.20;
+        col += texture2D(tDiffuse, clamp(uv - dir * 1.0, 0.001, 0.999)).rgb * 0.55;
+        col += texture2D(tDiffuse, clamp(uv - dir * 2.0, 0.001, 0.999)).rgb * 0.35;
+        col += texture2D(tDiffuse, clamp(uv - dir * 3.0, 0.001, 0.999)).rgb * 0.20;
         wSum += 1.1;
       }
 
-      gl_FragColor = vec4(col / wSum, 1.0);
+      gl_FragColor = vec4((col / wSum) + vec3(dropSpec), 1.0);
     }
   `,
 };

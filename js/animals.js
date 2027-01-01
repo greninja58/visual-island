@@ -1009,7 +1009,7 @@ export function createAnimalSystem({
         poseSink: 0,
         posePitch: 0,
         poseRoll: 0,
-        baseModelY: -minY * normScale * sp.sc,
+        baseModelY: (-minY * normScale * sp.sc) + 0.03,
         baseScale: normScale * sp.sc,
         action,
         phase: rng() * Math.PI * 2,
@@ -1660,7 +1660,7 @@ export function createAnimalSystem({
               ? 3.1
               : a.state === 'sniff'
                 ? 0.62
-                : (a.species === 'horse' ? 2.4 : 1.75);
+                : (a.species === 'horse' ? 3.2 : 1.75);
       }
 
       a.speed = THREE.MathUtils.lerp(a.speed, targetSpd, Math.min(1, dt * 4.5));
@@ -1890,30 +1890,32 @@ export function createAnimalSystem({
       let tgtSink = 0, tgtPitch = 0, tgtRoll = 0;
       if ((a.hopWindup ?? 0) > 0) {
         // Anticipation crouch wind-up right before launch!
-        tgtSink = a.species === 'fox' ? -0.13 : -0.20;
-        tgtPitch = 0.14;
+        tgtSink = a.species === 'fox' ? -0.13 : -0.10;
+        tgtPitch = a.species === 'fox' ? 0.14 : 0.08;
       } else if (a.state === 'sleep') {
-        tgtSink = a.species === 'fox' ? -0.14 : -0.62;
-        tgtPitch = a.species === 'fox' ? 0.04 : 0.08;
-        tgtRoll = a.species === 'fox' ? 0.20 : 0.36;
-      } else if (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') {
-        tgtSink = a.species === 'fox' ? -0.08 : -0.04;
-        tgtPitch = a.species === 'fox' ? -0.06 : 0.06;
-      } else if (a.state === 'huddle_storm') {
+        // Keep horse resting hooves visible above grass instead of burying body at -0.62!
         tgtSink = a.species === 'fox' ? -0.14 : -0.22;
-        tgtPitch = 0.22 + Math.sin(elapsed * 5.5 + a.phase) * 0.03;
-        tgtRoll = Math.sin(elapsed * 4.2 + a.phase) * 0.05;
+        tgtPitch = a.species === 'fox' ? 0.04 : 0.04;
+        tgtRoll = a.species === 'fox' ? 0.20 : 0.18;
+      } else if (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') {
+        tgtSink = a.species === 'fox' ? -0.08 : 0.0;
+        tgtPitch = a.species === 'fox' ? -0.06 : 0.03;
+      } else if (a.state === 'huddle_storm') {
+        // Keep horse braced & legs clearly visible in rain/storm (never shoved underground!)
+        tgtSink = a.species === 'fox' ? -0.14 : 0.0;
+        tgtPitch = (a.species === 'fox' ? 0.22 : 0.08) + Math.sin(elapsed * 5.5 + a.phase) * 0.025;
+        tgtRoll = Math.sin(elapsed * 4.2 + a.phase) * 0.03;
       } else if (a.state === 'dig') {
-        tgtSink = a.species === 'fox' ? -0.04 + Math.sin(elapsed * 20.0 + a.phase) * 0.025 : -0.03;
-        tgtPitch = a.species === 'fox' ? 0.24 + Math.sin(elapsed * 20.0 + a.phase) * 0.05 : 0.14;
-        tgtRoll = Math.sin(elapsed * 20.0 + a.phase) * 0.07;
+        tgtSink = a.species === 'fox' ? -0.04 + Math.sin(elapsed * 20.0 + a.phase) * 0.025 : 0.0;
+        tgtPitch = a.species === 'fox' ? 0.24 + Math.sin(elapsed * 20.0 + a.phase) * 0.05 : 0.10;
+        tgtRoll = Math.sin(elapsed * 20.0 + a.phase) * 0.05;
       } else if (a.state === 'sniff') {
-        tgtPitch = (a.species === 'fox' ? 0.24 : 0.20) + Math.sin(elapsed * 11.0 + a.phase) * 0.04;
-        tgtRoll = Math.sin(elapsed * 5.2 + a.phase) * 0.04;
+        tgtPitch = (a.species === 'fox' ? 0.24 : 0.12) + Math.sin(elapsed * 11.0 + a.phase) * 0.03;
+        tgtRoll = Math.sin(elapsed * 5.2 + a.phase) * 0.03;
       } else if (a.state === 'drink') {
-        tgtPitch = 0.28 + Math.sin(elapsed * 4.5 + a.phase) * 0.03;
+        tgtPitch = (a.species === 'fox' ? 0.28 : 0.14) + Math.sin(elapsed * 4.5 + a.phase) * 0.02;
       } else if (a.state === 'survey_graze' && a.species === 'horse') {
-        tgtPitch = 0.16 + Math.sin(elapsed * 3.0 + a.phase) * 0.03;
+        tgtPitch = 0.10 + Math.sin(elapsed * 3.0 + a.phase) * 0.02;
       }
 
       // Inertialization (#13): capture residual pose delta on state switches & decay smoothly without pops!
@@ -1932,10 +1934,11 @@ export function createAnimalSystem({
       a.posePitch = THREE.MathUtils.lerp(a.posePitch, tgtPitch, Math.min(1, dt * 8.5)) + a.inerPitch * 0.12;
       a.poseRoll = THREE.MathUtils.lerp(a.poseRoll, tgtRoll, Math.min(1, dt * 6.5)) + a.inerRoll * 0.12;
 
-      // Additive Lean (#5): pitch forward accelerating, lean back braking!
+      // Additive Lean (#5): softer on horses so gallop morph clip isn't destabilized!
       const accel = dt > 0.001 ? (a.speed - (a.prevSpeed ?? a.speed)) / dt : 0;
       a.prevSpeed = a.speed;
-      const wantAccelPitch = a.state === 'sleep' ? 0 : clamp(accel * 0.022, -0.14, 0.14);
+      const maxLean = a.species === 'horse' ? 0.05 : 0.14;
+      const wantAccelPitch = a.state === 'sleep' ? 0 : clamp(accel * (a.species === 'horse' ? 0.008 : 0.022), -maxLean, maxLean);
       a.accelPitch = THREE.MathUtils.lerp(a.accelPitch ?? 0, wantAccelPitch, Math.min(1, dt * 7.0));
 
       // Smoothly clamp root ground height strictly above water level (+ player hop height!)
@@ -1957,30 +1960,29 @@ export function createAnimalSystem({
       a.root.rotation.order = 'YXZ';
       a.root.rotation.y = a.heading;
       // Fluid banking roll into sweeping turns + multi-phase gait cadence bob/pitch (#1 Gait, #5 Additive Lean)!
-      const bankRoll = clamp(-(a.turnRate ?? 0) * a.speed * 0.022, -0.18, 0.18);
+      const maxBank = a.species === 'horse' ? 0.12 : 0.18;
+      const bankRoll = clamp(-(a.turnRate ?? 0) * a.speed * (a.species === 'horse' ? 0.012 : 0.022), -maxBank, maxBank);
       const turnTailWant = clamp(-(a.turnRate ?? 0) * 0.22, -0.45, 0.45);
       const tailSpringF = 48 * (turnTailWant - (a.tailLag ?? 0)) - 9.5 * (a.tailLagVel ?? 0);
       a.tailLagVel = (a.tailLagVel ?? 0) + tailSpringF * dt;
       a.tailLag = (a.tailLag ?? 0) + a.tailLagVel * dt;
 
-      let gaitBob = 0, gaitPitch = 0;
+      let gaitPitch = 0;
       if (a.speed > 0.2 && a.state !== 'sleep') {
         const isHorse = a.species === 'horse';
         const isGallop = a.speed > (isHorse ? 4.2 : 3.1);
-        const cadence = isHorse ? (3.0 + a.speed * 1.45) : (4.2 + a.speed * 2.1);
+        const cadence = isHorse ? (3.0 + a.speed * 1.25) : (4.2 + a.speed * 2.1);
         a.stridePhase = (a.stridePhase ?? 0) + dt * cadence;
         const amp = Math.min(1, a.speed / (isHorse ? 3.5 : 2.6));
-        if (isHorse) {
-          gaitBob = (isGallop ? Math.max(0, Math.sin(a.stridePhase)) * 0.072 : Math.abs(Math.sin(a.stridePhase)) * 0.044) * amp;
-          gaitPitch = Math.cos(a.stridePhase) * (isGallop ? 0.068 : 0.036) * amp;
-          a.model.position.y += gaitBob;
-        } else {
-          // Subtle bounding pitch on foxes during trot/sprint
+        if (!isHorse) {
+          // Foxes benefit from subtle bounding pitch during trot/sprint;
+          // horse.glb already bakes full gallop lift & pitch into its 15-frame morph clip!
           gaitPitch = Math.cos(a.stridePhase) * (isGallop ? 0.048 : 0.02) * amp;
         }
       }
       const airPitch = (a.jumpY > 0.04) ? clamp(-a.jumpVel * 0.042, -0.26, 0.26) : 0;
-      a.root.rotation.x = slopePitch + a.posePitch + gaitPitch + a.accelPitch + airPitch;
+      const effSlopePitch = a.species === 'horse' ? clamp(slopePitch, -0.32, 0.32) : slopePitch;
+      a.root.rotation.x = effSlopePitch + a.posePitch + gaitPitch + a.accelPitch + airPitch;
       a.root.rotation.z = slopeRoll + a.poseRoll + bankRoll;
 
       // ---- REAL SKELETAL BONE ARTICULATION FOR FOXES ----
@@ -2208,16 +2210,16 @@ export function createAnimalSystem({
           }
         }
       } else if (a.species === 'horse' && a.action) {
-        if (a.state === 'sleep') {
-          // Relax gallop morph targets completely toward horse's calm neutral standing rest geometry while tucked down!
+        // horse.glb base mesh (F00) is a clean 4-hooves-planted stance; morph frames F06-F08 are mid-air gallop gather.
+        // Blend weight smoothly to 0.0 (F00) whenever slow/resting/huddling so legs never freeze tucked mid-air!
+        const isResting = a.state === 'sleep' || a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest' || a.state === 'huddle_storm' || a.state === 'drink' || a.state === 'survey_graze';
+        const wantWeight = isResting ? 0.0 : clamp((a.speed - 0.55) / 1.45, 0.0, 1.0);
+        a.action.weight = THREE.MathUtils.lerp(a.action.weight ?? 0.0, wantWeight, Math.min(1, dt * 8.0));
+        if (wantWeight < 0.05) {
           a.action.timeScale = 0.0;
-          a.action.weight = THREE.MathUtils.lerp(a.action.weight ?? 1.0, 0.0, Math.min(1, dt * 6.0));
-        } else if (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest' || a.speed < 0.22) {
-          a.action.weight = THREE.MathUtils.lerp(a.action.weight ?? 1.0, 0.15, Math.min(1, dt * 6.0));
-          a.action.timeScale = 0.03;
+          if (a.action.weight < 0.03) a.action.time = 0.0;
         } else {
-          a.action.weight = THREE.MathUtils.lerp(a.action.weight ?? 1.0, 1.0, Math.min(1, dt * 6.0));
-          a.action.timeScale = clamp(a.speed / 3.8, 0.42, 1.42);
+          a.action.timeScale = clamp(a.speed / 3.4, 0.72, 1.32);
         }
       }
 

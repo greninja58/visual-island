@@ -873,6 +873,19 @@ export function createAnimalSystem({
         shelterKind: null,
         jumpY: 0,
         jumpVel: 0,
+        hopWindup: 0,
+        landSpring: 0,
+        landVel: 0,
+        prevSpeed: 0,
+        accelPitch: 0,
+        slopePitchS: 0,
+        slopeRollS: 0,
+        inerSink: 0,
+        inerPitch: 0,
+        inerRoll: 0,
+        prevAnimState: 'wander',
+        tailLag: 0,
+        tailLagVel: 0,
         stuckTimer: 0,
         stuckX: spawnPos.x,
         stuckZ: spawnPos.z,
@@ -975,6 +988,19 @@ export function createAnimalSystem({
         shelterKind: null,
         jumpY: 0,
         jumpVel: 0,
+        hopWindup: 0,
+        landSpring: 0,
+        landVel: 0,
+        prevSpeed: 0,
+        accelPitch: 0,
+        slopePitchS: 0,
+        slopeRollS: 0,
+        inerSink: 0,
+        inerPitch: 0,
+        inerRoll: 0,
+        prevAnimState: 'wander',
+        tailLag: 0,
+        tailLagVel: 0,
         stuckTimer: 0,
         stuckX: spawnPos.x,
         stuckZ: spawnPos.z,
@@ -1298,14 +1324,54 @@ export function createAnimalSystem({
       a.fxTimer = Math.max(0, a.fxTimer - dt);
       a.stateTimer -= dt;
 
-      // Vertical jump hop physics (for player-controlled playful hops!)
+      // Anticipation crouch wind-up -> buoyant hang-time apex -> snappy landing recovery!
+      if ((a.hopWindup ?? 0) > 0) {
+        a.hopWindup -= dt;
+        if (a.hopWindup <= 0) {
+          a.hopWindup = 0;
+          a.jumpVel = a.species === 'horse' ? 6.6 : 5.6;
+          a.jumpY = 0.05;
+          a.landSpring = 0.06; // subtle stretch kick at launch
+          a.landVel = 1.4;
+          if (audio?.isEnabled?.()) {
+            _wPos.copy(a.pos); parentGroup.localToWorld(_wPos);
+            audio.playAnimalStep?.(_wPos, a.species, a.onBridge ? 'wood' : snowAccum > 0.25 ? 'snow' : 'grass');
+          }
+        }
+      }
+      // Vertical jump hop physics with Hang Time (lighter gravity near apex, snappier fall)
       if (a.jumpY > 0 || a.jumpVel > 0) {
-        a.jumpVel -= 15.5 * dt;
+        const apexBand = Math.abs(a.jumpVel) < 1.35;
+        const gravScale = apexBand ? 0.62 : (a.jumpVel < 0 ? 1.12 : 1.0);
+        const impactVy = a.jumpVel;
+        a.jumpVel -= 15.5 * gravScale * dt;
         a.jumpY += a.jumpVel * dt;
         if (a.jumpY <= 0) {
           a.jumpY = 0;
           a.jumpVel = 0;
+          // Landing Recovery spring + micro dust burst + foley synced to touch-down velocity!
+          const hitStr = clamp(-impactVy / 7.5, 0.25, 1.0);
+          a.landVel = (a.landVel ?? 0) - hitStr * (a.species === 'horse' ? 3.2 : 2.6);
+          if (audio?.isEnabled?.()) {
+            _wPos.copy(a.pos); parentGroup.localToWorld(_wPos);
+            audio.playAnimalStep?.(_wPos, a.species, a.onBridge ? 'wood' : snowAccum > 0.25 ? 'snow' : 'grass');
+          }
+          const dustCol = snowAccum > 0.25 ? [0.92, 0.95, 1.0] : [0.76, 0.64, 0.46];
+          for (let k = 0; k < 4; k++) {
+            const da = (k / 4) * Math.PI * 2 + rng() * 0.8;
+            emitParticle(
+              a.pos.x + Math.cos(da) * 0.28, a.pos.y + 0.08, a.pos.z + Math.sin(da) * 0.28,
+              Math.cos(da) * 1.1, 0.8 + rng() * 0.9, Math.sin(da) * 1.1,
+              dustCol[0], dustCol[1], dustCol[2], 0.42, 4.5
+            );
+          }
         }
+      }
+      // Step critically-damped landing recovery spring (squash on land, subtle stretch on takeoff)
+      {
+        const springF = -92 * (a.landSpring ?? 0) - 13.5 * (a.landVel ?? 0);
+        a.landVel = (a.landVel ?? 0) + springF * dt;
+        a.landSpring = clamp((a.landSpring ?? 0) + a.landVel * dt, -0.22, 0.14);
       }
 
       if (isControlled) {
@@ -1785,26 +1851,48 @@ export function createAnimalSystem({
         }
       }
 
-      // Smooth bridge-or-terrain grounding + exact slope pitch alignment!
+      // Smooth bridge-or-terrain grounding + 4-point Surface Normal alignment (pitch + roll!)
       const lx = a.pos.x - a.info.offset.x;
       const lz = a.pos.z - a.info.offset.z;
       const fwdX = Math.sin(a.heading);
       const fwdZ = Math.cos(a.heading);
+      const rightX = Math.cos(a.heading);
+      const rightZ = -Math.sin(a.heading);
       const finalBridge = a.onBridge ? queryBridgeAt(a.pos.x, a.pos.z, 0.55) : null;
-      let gy, slopePitch;
+      let gy, rawPitch, rawRoll = 0;
       if (finalBridge) {
         gy = finalBridge.py + finalBridge.bridge.surfaceOffset;
         const alignSign = (fwdX * finalBridge.tg.x + fwdZ * finalBridge.tg.z) >= 0 ? -1 : 1;
-        slopePitch = Math.atan2(finalBridge.tg.y, Math.hypot(finalBridge.tg.x, finalBridge.tg.z)) * alignSign * 0.85;
+        rawPitch = Math.atan2(finalBridge.tg.y, Math.hypot(finalBridge.tg.x, finalBridge.tg.z)) * alignSign * 0.85;
+        rawRoll = 0;
       } else {
-        gy = a.info.offset.y + a.info.topH(lx, lz);
-        const gAhead = a.info.offset.y + a.info.topH(lx + fwdX * 0.55, lz + fwdZ * 0.55);
-        slopePitch = Math.atan2(gy - gAhead, 0.55) * 0.65;
+        const halfLen = a.species === 'horse' ? 0.92 : 0.55;
+        const halfWid = a.species === 'horse' ? 0.44 : 0.28;
+        const hC = a.info.offset.y + a.info.topH(lx, lz);
+        const hF = a.info.offset.y + a.info.topH(lx + fwdX * halfLen, lz + fwdZ * halfLen);
+        const hB = a.info.offset.y + a.info.topH(lx - fwdX * halfLen, lz - fwdZ * halfLen);
+        const hL = a.info.offset.y + a.info.topH(lx - rightX * halfWid, lz - rightZ * halfWid);
+        const hR = a.info.offset.y + a.info.topH(lx + rightX * halfWid, lz + rightZ * halfWid);
+        gy = hC;
+        rawPitch = clamp(Math.atan2(hB - hF, halfLen * 2.0) * 0.78, -0.45, 0.45);
+        // Clamp steep cliff drops so animals never roll sideways upside-down
+        // (+rotation.z lifts local +X, so use hR - hL where hR samples local +X!)
+        const rollDiff = clamp(hR - hL, -0.55, 0.55);
+        rawRoll = clamp(Math.atan2(rollDiff, halfWid * 2.0) * 0.62, -0.28, 0.28);
       }
+      const normAlpha = Math.min(1, dt * 9.5);
+      a.slopePitchS = THREE.MathUtils.lerp(a.slopePitchS ?? rawPitch, rawPitch, normAlpha);
+      a.slopeRollS = THREE.MathUtils.lerp(a.slopeRollS ?? rawRoll, rawRoll, normAlpha);
+      const slopePitch = a.slopePitchS;
+      const slopeRoll = a.slopeRollS;
 
       // Target body sink, pitch & curl roll per state (foxes sit upright, curl cozy sideways asleep, nose-dip to sniff/dig!)
       let tgtSink = 0, tgtPitch = 0, tgtRoll = 0;
-      if (a.state === 'sleep') {
+      if ((a.hopWindup ?? 0) > 0) {
+        // Anticipation crouch wind-up right before launch!
+        tgtSink = a.species === 'fox' ? -0.13 : -0.20;
+        tgtPitch = 0.14;
+      } else if (a.state === 'sleep') {
         tgtSink = a.species === 'fox' ? -0.14 : -0.62;
         tgtPitch = a.species === 'fox' ? 0.04 : 0.08;
         tgtRoll = a.species === 'fox' ? 0.20 : 0.36;
@@ -1812,7 +1900,6 @@ export function createAnimalSystem({
         tgtSink = a.species === 'fox' ? -0.08 : -0.04;
         tgtPitch = a.species === 'fox' ? -0.06 : 0.06;
       } else if (a.state === 'huddle_storm') {
-        // Crouched low, head tucked forward bracing against fierce Typhoon wind gusts!
         tgtSink = a.species === 'fox' ? -0.14 : -0.22;
         tgtPitch = 0.22 + Math.sin(elapsed * 5.5 + a.phase) * 0.03;
         tgtRoll = Math.sin(elapsed * 4.2 + a.phase) * 0.05;
@@ -1829,37 +1916,75 @@ export function createAnimalSystem({
         tgtPitch = 0.16 + Math.sin(elapsed * 3.0 + a.phase) * 0.03;
       }
 
-      a.poseSink = THREE.MathUtils.lerp(a.poseSink, tgtSink, Math.min(1, dt * 4.5));
-      a.posePitch = THREE.MathUtils.lerp(a.posePitch, tgtPitch, Math.min(1, dt * 6.0));
-      a.poseRoll = THREE.MathUtils.lerp(a.poseRoll, tgtRoll, Math.min(1, dt * 4.5));
+      // Inertialization (#13): capture residual pose delta on state switches & decay smoothly without pops!
+      if (a.prevAnimState !== a.state) {
+        a.inerSink = clamp((a.poseSink ?? 0) - tgtSink, -0.35, 0.35);
+        a.inerPitch = clamp((a.posePitch ?? 0) - tgtPitch, -0.35, 0.35);
+        a.inerRoll = clamp((a.poseRoll ?? 0) - tgtRoll, -0.35, 0.35);
+        a.prevAnimState = a.state;
+      }
+      const inerDecay = Math.exp(-dt * 9.5) * (1.0 + dt * 9.5);
+      a.inerSink = (a.inerSink ?? 0) * inerDecay;
+      a.inerPitch = (a.inerPitch ?? 0) * inerDecay;
+      a.inerRoll = (a.inerRoll ?? 0) * inerDecay;
+
+      a.poseSink = THREE.MathUtils.lerp(a.poseSink, tgtSink, Math.min(1, dt * 7.5)) + a.inerSink * 0.12;
+      a.posePitch = THREE.MathUtils.lerp(a.posePitch, tgtPitch, Math.min(1, dt * 8.5)) + a.inerPitch * 0.12;
+      a.poseRoll = THREE.MathUtils.lerp(a.poseRoll, tgtRoll, Math.min(1, dt * 6.5)) + a.inerRoll * 0.12;
+
+      // Additive Lean (#5): pitch forward accelerating, lean back braking!
+      const accel = dt > 0.001 ? (a.speed - (a.prevSpeed ?? a.speed)) / dt : 0;
+      a.prevSpeed = a.speed;
+      const wantAccelPitch = a.state === 'sleep' ? 0 : clamp(accel * 0.022, -0.14, 0.14);
+      a.accelPitch = THREE.MathUtils.lerp(a.accelPitch ?? 0, wantAccelPitch, Math.min(1, dt * 7.0));
 
       // Smoothly clamp root ground height strictly above water level (+ player hop height!)
       const minDryY = a.info.offset.lengthSq() < 0.1 ? WATER_LEVEL + 0.12 : -99;
       const baseGroundY = Math.max(gy, minDryY);
       a.pos.y = THREE.MathUtils.lerp(a.pos.y, baseGroundY, Math.min(1, dt * 12)) + (a.jumpY > 0 ? a.jumpY - (a.prevJumpY ?? 0) : -(a.prevJumpY ?? 0));
       a.prevJumpY = a.jumpY ?? 0;
-      // Offset model child slightly down so root.position stays strictly on the terrain surface!
-      a.model.position.y = (a.baseModelY ?? 0) + a.poseSink;
+      // Offset model child slightly down so root.position stays strictly on the terrain surface (+ landing recovery squash!)
+      const ls = a.landSpring ?? 0;
+      a.model.position.y = (a.baseModelY ?? 0) + a.poseSink + ls * 0.55;
       const breathFreq = a.state === 'sleep' ? 1.15 : (a.state === 'sit' || a.state === 'shelter_rest') ? 1.65 : isHotSun ? 3.4 : a.state === 'huddle_storm' ? 3.8 : 2.8;
       const breathAmp = a.state === 'sleep' ? 0.045 : a.state === 'sit' ? 0.025 : isHotSun ? 0.022 : 0.012;
       const bs = a.baseScale ?? 1;
-      a.model.scale.set(bs * (1 + Math.sin(elapsed * breathFreq + a.phase) * breathAmp * 0.45), bs * (1 + Math.sin(elapsed * breathFreq + a.phase) * breathAmp), bs);
+      const squashY = 1 + ls * 0.42;
+      const squashXZ = 1 - ls * 0.22;
+      const br = Math.sin(elapsed * breathFreq + a.phase) * breathAmp;
+      a.model.scale.set(bs * (1 + br * 0.45) * squashXZ, bs * (1 + br) * squashY, bs * squashXZ);
 
       a.root.rotation.order = 'YXZ';
       a.root.rotation.y = a.heading;
-      // Fluid banking roll into sweeping turns + lively horse stride cadence bob!
-      const bankRoll = clamp(-(a.turnRate ?? 0) * a.speed * 0.018, -0.15, 0.15);
-      let gaitBob = 0, gaitPitch = 0;
-      if (a.species === 'horse' && a.speed > 0.25 && a.state !== 'sleep') {
-        a.stridePhase = (a.stridePhase ?? 0) + dt * (3.2 + a.speed * 1.45);
-        gaitBob = Math.abs(Math.sin(a.stridePhase)) * 0.048 * Math.min(1, a.speed / 3.5);
-        gaitPitch = Math.cos(a.stridePhase) * 0.045 * Math.min(1, a.speed / 3.5);
-        a.model.position.y += gaitBob;
-      }
-      a.root.rotation.x = slopePitch + a.posePitch + gaitPitch;
-      a.root.rotation.z = a.poseRoll + bankRoll;
+      // Fluid banking roll into sweeping turns + multi-phase gait cadence bob/pitch (#1 Gait, #5 Additive Lean)!
+      const bankRoll = clamp(-(a.turnRate ?? 0) * a.speed * 0.022, -0.18, 0.18);
+      const turnTailWant = clamp(-(a.turnRate ?? 0) * 0.22, -0.45, 0.45);
+      const tailSpringF = 48 * (turnTailWant - (a.tailLag ?? 0)) - 9.5 * (a.tailLagVel ?? 0);
+      a.tailLagVel = (a.tailLagVel ?? 0) + tailSpringF * dt;
+      a.tailLag = (a.tailLag ?? 0) + a.tailLagVel * dt;
 
-      // ---- REAL SKELETAL BONE ARTICULATION FOR FOXES (digging legs clawing, sitting haunches, sleeping curl, sniffing head!) ----
+      let gaitBob = 0, gaitPitch = 0;
+      if (a.speed > 0.2 && a.state !== 'sleep') {
+        const isHorse = a.species === 'horse';
+        const isGallop = a.speed > (isHorse ? 4.2 : 3.1);
+        const cadence = isHorse ? (3.0 + a.speed * 1.45) : (4.2 + a.speed * 2.1);
+        a.stridePhase = (a.stridePhase ?? 0) + dt * cadence;
+        const amp = Math.min(1, a.speed / (isHorse ? 3.5 : 2.6));
+        if (isHorse) {
+          gaitBob = (isGallop ? Math.max(0, Math.sin(a.stridePhase)) * 0.072 : Math.abs(Math.sin(a.stridePhase)) * 0.044) * amp;
+          gaitPitch = Math.cos(a.stridePhase) * (isGallop ? 0.068 : 0.036) * amp;
+          a.model.position.y += gaitBob;
+        } else {
+          // Subtle bounding pitch on foxes during trot/sprint
+          gaitPitch = Math.cos(a.stridePhase) * (isGallop ? 0.048 : 0.02) * amp;
+        }
+      }
+      const airPitch = (a.jumpY > 0.04) ? clamp(-a.jumpVel * 0.042, -0.26, 0.26) : 0;
+      a.root.rotation.x = slopePitch + a.posePitch + gaitPitch + a.accelPitch + airPitch;
+      a.root.rotation.z = slopeRoll + a.poseRoll + bankRoll;
+
+      // ---- REAL SKELETAL BONE ARTICULATION FOR FOXES ----
+      // Includes: #3 Counter Rotation, #4 Overlapping Action, #14 Kinetic Chain + existing dig/sit/sleep/sniff!
       if (a.species === 'fox' && a.bones && a.boneWeights) {
         const bw = a.boneWeights;
         const blendSpd = Math.min(1, dt * 7.5);
@@ -1868,6 +1993,25 @@ export function createAnimalSystem({
         bw.sleep = THREE.MathUtils.lerp(bw.sleep, a.state === 'sleep' ? 1 : 0, blendSpd);
         bw.sniff = THREE.MathUtils.lerp(bw.sniff, a.state === 'sniff' ? 1 : 0, blendSpd);
         const bn = a.bones;
+
+        // Locomotion Counter Rotation + Overlapping Action tail wave + Kinetic Chain!
+        if (a.speed > 0.18 && a.state !== 'sleep') {
+          const locoAmt = clamp(a.speed / 3.2, 0.12, 1.0) * (1 - bw.dig * 0.85) * (1 - bw.sit);
+          const phi = a.stridePhase ?? 0;
+          const hipTwist = Math.sin(phi) * 0.09 * locoAmt;
+          addBoneRot(bn.b_Spine01_02, _axisY, hipTwist);
+          addBoneRot(bn.b_Spine02_03, _axisY, -hipTwist * 0.95);
+          addBoneRot(bn.b_Neck_04,    _axisY, hipTwist * 0.42 - (a.tailLag ?? 0) * 0.25);
+          addBoneRot(bn.b_Head_05,    _axisY, -hipTwist * 0.28 - (a.tailLag ?? 0) * 0.22);
+          // Progressive phase-lagged tail follow-through whip (0.52 rad delay per segment!)
+          const tl = a.tailLag ?? 0;
+          addBoneRot(bn.b_Tail01_012, _axisY, Math.sin(phi - 0.52) * 0.22 * locoAmt + tl * 0.72);
+          addBoneRot(bn.b_Tail02_013, _axisY, Math.sin(phi - 1.04) * 0.28 * locoAmt + tl * 0.65);
+          addBoneRot(bn.b_Tail03_014, _axisY, Math.sin(phi - 1.56) * 0.34 * locoAmt + tl * 0.58);
+          // Kinetic pitch ripple along spine during bounding sprints
+          addBoneRot(bn.b_Spine02_03, _axisZ, Math.cos(phi) * 0.055 * locoAmt);
+          addBoneRot(bn.b_Tail01_012, _axisZ, Math.cos(phi - 0.65) * 0.08 * locoAmt);
+        }
 
         if (bw.dig > 0.01) {
           const w = bw.dig;
@@ -1884,11 +2028,14 @@ export function createAnimalSystem({
           addBoneRot(bn.b_RightUpperArm_06, _axisZ, w * (0.28 + swingR * 0.68));
           addBoneRot(bn.b_RightForeArm_07,  _axisZ, w * (-0.32 - bendR * 0.72));
           addBoneRot(bn.b_RightHand_08,     _axisZ, w * (-0.25 - bendR * 0.45));
-          // Head & neck pitched intently down watching its digging paws + happy wagging tail!
-          addBoneRot(bn.b_Neck_04,          _axisZ, w * 0.34);
+          // Kinetic Chain (#14): paw strokes recoil through spine -> neck -> head -> tail!
+          addBoneRot(bn.b_Spine01_02,       _axisZ, w * (0.08 + swingL * 0.06));
+          addBoneRot(bn.b_Spine02_03,       _axisY, w * (swingL * 0.09));
+          addBoneRot(bn.b_Neck_04,          _axisZ, w * (0.34 - swingL * 0.05));
           addBoneRot(bn.b_Head_05,          _axisZ, w * (0.16 + Math.sin(cycL * 2) * 0.06));
           addBoneRot(bn.b_Tail01_012,       _axisY, w * Math.sin(elapsed * 9.0 + a.phase) * 0.35);
-          addBoneRot(bn.b_Tail02_013,       _axisY, w * Math.sin(elapsed * 9.0 + a.phase - 0.5) * 0.28);
+          addBoneRot(bn.b_Tail02_013,       _axisY, w * Math.sin(elapsed * 9.0 + a.phase - 0.55) * 0.30);
+          addBoneRot(bn.b_Tail03_014,       _axisY, w * Math.sin(elapsed * 9.0 + a.phase - 1.1) * 0.26);
         }
         if (bw.sit > 0.01) {
           const w = bw.sit;
@@ -1996,11 +2143,17 @@ export function createAnimalSystem({
         );
       }
 
-      // Animation clips synced accurately to locomotion & rest states!
+      // Animation clips synced accurately to locomotion & rest states + Stride Warping (#6)!
       if (a.species === 'fox') {
-        if (a.speed > 3.0) playFoxClip(a, 'Run');
-        else if (a.speed > 0.25) playFoxClip(a, 'Walk');
-        else playFoxClip(a, 'Survey');
+        if (a.speed > 3.0) {
+          playFoxClip(a, 'Run');
+          if (a.clips?.Run) a.clips.Run.timeScale = clamp(a.speed / 4.2, 0.72, 1.48);
+        } else if (a.speed > 0.25) {
+          playFoxClip(a, 'Walk');
+          if (a.clips?.Walk) a.clips.Walk.timeScale = clamp(a.speed / 1.9, 0.45, 1.48);
+        } else {
+          playFoxClip(a, 'Survey');
+        }
         if (a.clips?.Survey) {
           a.clips.Survey.timeScale = a.state === 'sleep' ? 0.08 : a.state === 'sit' ? 0.42 : a.state === 'dig' ? 1.65 : 1.0;
         }
@@ -2240,9 +2393,9 @@ export function createAnimalSystem({
       return { ok: false, msg: 'Try Jump, Sit, Sleep or Call' };
     }
     if (actionName === 'jump') {
-      if ((a.jumpY ?? 0) < 0.05) {
-        a.jumpVel = a.species === 'horse' ? 6.4 : 5.4;
-        a.jumpY = 0.06;
+      if ((a.jumpY ?? 0) < 0.05 && (a.hopWindup ?? 0) <= 0) {
+        // #7 Anticipation: crouch 95 ms before takeoff impulse fires!
+        a.hopWindup = 0.095;
         if (a.state === 'sleep' || a.state === 'sit') a.state = 'wander';
       }
       return { ok: true, msg: `${a.label} hopped!` };

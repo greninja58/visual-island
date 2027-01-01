@@ -497,8 +497,10 @@ export async function createPhysicsWorld({
       }
     }
 
-    // Vertical gravity + jump + smooth uphill/downhill ramp snap across trimeshes & curved bridges
-    const g = lowG ? -5.0 : -22.0;
+    // Vertical gravity + jump with Hang Time apex boost (#8) + Landing Recovery squash hook (#9)
+    const baseG = lowG ? -5.0 : -22.0;
+    const apexHang = !player.onGround && Math.abs(player.velY) < 1.65;
+    const g = baseG * (apexHang ? 0.65 : (player.velY < 0 && !player.onGround ? 1.12 : 1.0));
     if (input.jump && player.onGround) {
       player.velY = lowG ? 6.5 : 8.2;
       player.onGround = false;
@@ -512,6 +514,9 @@ export async function createPhysicsWorld({
       const groundY = player.pos.y + 0.75 - gHit.timeOfImpact;
       const desiredEyeY = groundY + player.eyeHeight;
       if (player.pos.y <= desiredEyeY + 0.55 && player.velY <= 0.1) {
+        if (!player.onGround && player.velY < -2.2) {
+          player.landingDip = Math.min(0.28, -player.velY * 0.024);
+        }
         player.pos.y = THREE.MathUtils.lerp(player.pos.y, desiredEyeY, Math.min(1, dt * 24));
         if (Math.abs(player.pos.y - desiredEyeY) < 0.04) player.pos.y = desiredEyeY;
         player.velY = 0;
@@ -522,6 +527,9 @@ export async function createPhysicsWorld({
       }
     } else {
       player.onGround = false;
+    }
+    if ((player.landingDip ?? 0) > 0.001) {
+      player.landingDip *= Math.exp(-dt * 12);
     }
 
     if (player.pos.y < -28) {

@@ -906,39 +906,61 @@ export function createAnimalSystem({
     }
   });
 
-  // ---- 2. Load & Spawn 2 Wild Highland Horses (exact raw vertex scale: 322.3 units -> 2.85m!) ----
-  loader.load('./assets/horse.glb', (gltf) => {
-    const tpl = gltf.scene;
-    const normScale = 2.85 / 322.3;
-    const minY = 0.80;
+  // ---- 2. Load & Spawn 2 Rigged Skeletal Wild Highland Horses (Quaternius CC0, 50 bones, 13 clips!) ----
+  function playHorseClip(a, clipName, loopOnce = false, timeScale = 1.0) {
+    if (!a.clips || !a.clips[clipName]) return;
+    if (a.activeClip === clipName) {
+      a.clips[clipName].timeScale = timeScale;
+      return;
+    }
+    const prev = a.clips[a.activeClip];
+    const next = a.clips[clipName];
+    next.reset();
+    next.setLoop(loopOnce ? THREE.LoopOnce : THREE.LoopRepeat, loopOnce ? 1 : Infinity);
+    next.clampWhenFinished = loopOnce;
+    next.setEffectiveTimeScale(timeScale);
+    next.setEffectiveWeight(1);
+    next.play();
+    if (prev) prev.crossFadeTo(next, clipName.includes('Death') ? 0.42 : 0.25, false);
+    a.activeClip = clipName;
+  }
 
-    const chestnutTex = makeHorseCoatTexture('chestnut');
-    const palominoTex = makeHorseCoatTexture('palomino');
-    const specs = [
-      { name: 'ChestnutHorse', tex: chestnutTex, x: 12.2, z: -7.5, side: 1, sc: 1.0 },
-      { name: 'PalominoHorse', tex: palominoTex, x: -13.5, z: -8.2, side: -1, sc: 0.94 },
-    ];
+  function spawnRiggedHorse(sp) {
+    loader.load(sp.file, (gltf) => {
+      const model = SkeletonUtils.clone(gltf.scene);
+      // Measure real raw bounds with armature transforms applied (exact length=5.691 -> 2.85m!)
+      const rawBox = new THREE.Box3().setFromObject(gltf.scene);
+      const rawSz = rawBox.getSize(new THREE.Vector3());
+      const normScale = 2.85 / Math.max(0.001, rawSz.x, rawSz.z);
+      const minY = rawBox.min.y;
 
-    for (const sp of specs) {
-      const model = tpl.clone(true);
       const mats = [];
       model.traverse((c) => {
         if (c.isMesh) {
           c.castShadow = true;
           c.receiveShadow = true;
-          // Rich painted PBR hide coat (vertex colors off so our dappled coat texture shines cleanly!)
-          const coatMat = new THREE.MeshStandardMaterial({
-            map: sp.tex,
-            roughness: 0.62,
-            metalness: 0.04,
-            vertexColors: false,
-          });
-          c.material = coatMat;
-          mats.push({ mat: coatMat, baseColor: coatMat.color.clone(), baseRough: coatMat.roughness });
+          if (c.material) {
+            const list = Array.isArray(c.material) ? c.material : [c.material];
+            const cloned = list.map((m) => {
+              const cm = m.clone();
+              if (/Eye_Black/i.test(cm.name)) {
+                cm.roughness = 0.08;
+                cm.metalness = 0.1;
+              } else if (/Hooves/i.test(cm.name)) {
+                cm.roughness = 0.55;
+              } else {
+                cm.roughness = 0.72;
+              }
+              mats.push({ mat: cm, baseColor: cm.color.clone(), baseRough: cm.roughness });
+              return cm;
+            });
+            c.material = Array.isArray(c.material) ? cloned : cloned[0];
+          }
         }
       });
+
       model.scale.setScalar(normScale * sp.sc);
-      model.position.y = -minY * normScale * sp.sc;
+      model.position.y = (-minY * normScale * sp.sc) + 0.015;
 
       const root = new THREE.Group();
       root.add(model);
@@ -950,22 +972,31 @@ export function createAnimalSystem({
       root.position.set(spawnPos.x, gy, spawnPos.z);
       group.add(root);
 
+      const bones = {};
+      model.traverse((node) => {
+        if (node.isBone || node.name) {
+          if (/^(Body|Back|Torso|Neck|Head|Ear|Front|Back|Tail)/.test(node.name)) bones[node.name] = node;
+        }
+      });
+
       const mixer = new THREE.AnimationMixer(model);
-      let action = null;
-      if (gltf.animations[0]) {
-        action = mixer.clipAction(gltf.animations[0]);
-        action.time = rng() * gltf.animations[0].duration;
-        action.timeScale = 0.52;
-        action.play();
+      const clips = {};
+      for (const cl of gltf.animations) {
+        const shortName = cl.name.includes('|') ? cl.name.split('|').pop() : cl.name;
+        clips[shortName] = mixer.clipAction(cl);
       }
       mixers.push(mixer);
 
-      animals.push({
+      const horse = {
         species: 'horse',
         name: sp.name,
         label: sp.name === 'ChestnutHorse' ? 'Chestnut' : 'Palomino',
         root,
         model,
+        bones,
+        boneWeights: { dig: 0, sit: 0, sleep: 0, sniff: 0 },
+        clips,
+        activeClip: null,
         colRadius: 1.28,
         mats,
         info,
@@ -1009,13 +1040,17 @@ export function createAnimalSystem({
         poseSink: 0,
         posePitch: 0,
         poseRoll: 0,
-        baseModelY: (-minY * normScale * sp.sc) + 0.03,
+        baseModelY: (-minY * normScale * sp.sc) + 0.015,
         baseScale: normScale * sp.sc,
-        action,
         phase: rng() * Math.PI * 2,
-      });
-    }
-  });
+      };
+      playHorseClip(horse, 'Walk', false, 1.0);
+      animals.push(horse);
+    });
+  }
+
+  spawnRiggedHorse({ name: 'ChestnutHorse', file: './assets/horse.glb', x: 12.2, z: -7.5, side: 1, sc: 1.0 });
+  spawnRiggedHorse({ name: 'PalominoHorse', file: './assets/horse_white.glb', x: -13.5, z: -8.2, side: -1, sc: 0.94 });
 
   // ---- 3. Load & Spawn 3 Tarn Pond Ducks (duck.glb has internal 0.01 node matrix -> 1.65m native length!) ----
   loader.load('./assets/duck.glb', (gltf) => {
@@ -1093,10 +1128,17 @@ export function createAnimalSystem({
   const _axisY = new THREE.Vector3(0, 1, 0);
   const _axisZ = new THREE.Vector3(0, 0, 1);
   const _dq = new THREE.Quaternion();
+  const _touchedBones = [];
   let lastWeatherSig = '';
 
   function addBoneRot(bone, axis, angle) {
     if (!bone || Math.abs(angle) < 0.001) return;
+    if (!bone.userData._addSaved) {
+      if (!bone.userData._preAddQ) bone.userData._preAddQ = new THREE.Quaternion();
+      bone.userData._preAddQ.copy(bone.quaternion);
+      bone.userData._addSaved = true;
+      _touchedBones.push(bone);
+    }
     _dq.setFromAxisAngle(axis, angle);
     bone.quaternion.multiply(_dq);
   }
@@ -1147,6 +1189,13 @@ export function createAnimalSystem({
       h.group.scale.set(sc, (0.45 + h.depth * 0.85) * fade, sc);
     }
 
+    // Restore exact pre-additive bone quaternions before advancing AnimationMixers (zero drift or runaway tail spin!)
+    for (let i = 0; i < _touchedBones.length; i++) {
+      const b = _touchedBones[i];
+      b.quaternion.copy(b.userData._preAddQ);
+      b.userData._addSaved = false;
+    }
+    _touchedBones.length = 0;
     for (const m of mixers) m.update(dt);
 
     const fires = getActiveFires ? getActiveFires() : [];
@@ -1893,29 +1942,30 @@ export function createAnimalSystem({
         tgtSink = a.species === 'fox' ? -0.13 : -0.10;
         tgtPitch = a.species === 'fox' ? 0.14 : 0.08;
       } else if (a.state === 'sleep') {
-        // Keep horse resting hooves visible above grass instead of burying body at -0.62!
-        tgtSink = a.species === 'fox' ? -0.14 : -0.22;
-        tgtPitch = a.species === 'fox' ? 0.04 : 0.04;
-        tgtRoll = a.species === 'fox' ? 0.20 : 0.18;
+        // Real skeletal curled sleep clip (Death clamped flat on grass) for horses!
+        tgtSink = a.species === 'fox' ? -0.14 : 0.0;
+        tgtPitch = a.species === 'fox' ? 0.04 : 0.0;
+        tgtRoll = a.species === 'fox' ? 0.20 : 0.0;
       } else if (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') {
         tgtSink = a.species === 'fox' ? -0.08 : 0.0;
-        tgtPitch = a.species === 'fox' ? -0.06 : 0.03;
+        tgtPitch = a.species === 'fox' ? -0.06 : 0.0;
       } else if (a.state === 'huddle_storm') {
         // Keep horse braced & legs clearly visible in rain/storm (never shoved underground!)
         tgtSink = a.species === 'fox' ? -0.14 : 0.0;
-        tgtPitch = (a.species === 'fox' ? 0.22 : 0.08) + Math.sin(elapsed * 5.5 + a.phase) * 0.025;
-        tgtRoll = Math.sin(elapsed * 4.2 + a.phase) * 0.03;
+        tgtPitch = (a.species === 'fox' ? 0.22 : 0.0) + Math.sin(elapsed * 5.5 + a.phase) * (a.species === 'fox' ? 0.025 : 0.01);
+        tgtRoll = Math.sin(elapsed * 4.2 + a.phase) * (a.species === 'fox' ? 0.03 : 0.015);
       } else if (a.state === 'dig') {
         tgtSink = a.species === 'fox' ? -0.04 + Math.sin(elapsed * 20.0 + a.phase) * 0.025 : 0.0;
-        tgtPitch = a.species === 'fox' ? 0.24 + Math.sin(elapsed * 20.0 + a.phase) * 0.05 : 0.10;
-        tgtRoll = Math.sin(elapsed * 20.0 + a.phase) * 0.05;
+        tgtPitch = a.species === 'fox' ? 0.24 + Math.sin(elapsed * 20.0 + a.phase) * 0.05 : 0.0;
+        tgtRoll = a.species === 'fox' ? Math.sin(elapsed * 20.0 + a.phase) * 0.05 : 0.0;
       } else if (a.state === 'sniff') {
-        tgtPitch = (a.species === 'fox' ? 0.24 : 0.12) + Math.sin(elapsed * 11.0 + a.phase) * 0.03;
-        tgtRoll = Math.sin(elapsed * 5.2 + a.phase) * 0.03;
+        tgtPitch = a.species === 'fox' ? (0.24 + Math.sin(elapsed * 11.0 + a.phase) * 0.03) : 0.0;
+        tgtRoll = a.species === 'fox' ? Math.sin(elapsed * 5.2 + a.phase) * 0.03 : 0.0;
       } else if (a.state === 'drink') {
-        tgtPitch = (a.species === 'fox' ? 0.28 : 0.14) + Math.sin(elapsed * 4.5 + a.phase) * 0.02;
+        tgtPitch = a.species === 'fox' ? (0.28 + Math.sin(elapsed * 4.5 + a.phase) * 0.02) : 0.0;
       } else if (a.state === 'survey_graze' && a.species === 'horse') {
-        tgtPitch = 0.10 + Math.sin(elapsed * 3.0 + a.phase) * 0.02;
+        // Eating skeletal clip already lowers neck & muzzle straight into grass!
+        tgtPitch = 0.0;
       }
 
       // Inertialization (#13): capture residual pose delta on state switches & decay smoothly without pops!
@@ -2082,6 +2132,45 @@ export function createAnimalSystem({
         }
       }
 
+      // ---- REAL SKELETAL BONE ARTICULATION FOR HORSES (pawing dig leg, folded sit rest, overlapping tail/head!) ----
+      if (a.species === 'horse' && a.bones && a.boneWeights) {
+        const bw = a.boneWeights;
+        const blendSpd = Math.min(1, dt * 7.0);
+        bw.dig   = THREE.MathUtils.lerp(bw.dig,   a.state === 'dig'   ? 1 : 0, blendSpd);
+        bw.sit   = THREE.MathUtils.lerp(bw.sit,   (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') ? 1 : 0, blendSpd);
+        bw.sniff = THREE.MathUtils.lerp(bw.sniff, a.state === 'sniff' ? 1 : 0, blendSpd);
+        const bn = a.bones;
+
+        if (a.speed > 0.2 && a.state !== 'sleep') {
+          const locoAmt = clamp(a.speed / 3.8, 0.12, 1.0);
+          const phi = a.stridePhase ?? 0;
+          const tl = a.tailLag ?? 0;
+          addBoneRot(bn.Neck2, _axisY, -tl * 0.18);
+          addBoneRot(bn.Head,  _axisY, -tl * 0.14);
+          addBoneRot(bn.Tail1, _axisY, Math.sin(phi - 0.5) * 0.09 * locoAmt + tl * 0.28);
+          addBoneRot(bn.Tail2, _axisY, Math.sin(phi - 1.0) * 0.11 * locoAmt + tl * 0.22);
+          addBoneRot(bn.Tail3, _axisY, Math.sin(phi - 1.5) * 0.13 * locoAmt + tl * 0.18);
+        }
+        if (bw.dig > 0.01) {
+          // Real alternating front hoof pawing scoop (right foreleg lifts, reaches forward, scrapes dirt back!)
+          const w = bw.dig;
+          const cyc = elapsed * 8.5 + a.phase;
+          const lift = Math.max(0, Math.sin(cyc));
+          const sweep = Math.cos(cyc);
+          addBoneRot(bn['FrontUpperLeg.R'], _axisX, w * (-0.52 * lift + 0.18 * sweep));
+          addBoneRot(bn['FrontLowerLeg.R'], _axisX, w * (0.68 * lift));
+          addBoneRot(bn['FrontUpperLeg.L'], _axisX, w * (-0.08 * (1 - lift)));
+          addBoneRot(bn.Neck2, _axisX, w * (0.14 + 0.06 * lift));
+          addBoneRot(bn.Head,  _axisX, w * (0.10 + 0.05 * sweep));
+          addBoneRot(bn.Tail1, _axisY, w * Math.sin(elapsed * 5.0 + a.phase) * 0.24);
+        }
+        if (bw.sniff > 0.01) {
+          const w = bw.sniff;
+          addBoneRot(bn.Head,  _axisY, w * Math.sin(elapsed * 3.6 + a.phase) * 0.28);
+          addBoneRot(bn.Neck2, _axisY, w * Math.sin(elapsed * 3.6 + a.phase - 0.4) * 0.14);
+        }
+      }
+
       // Expressive particle bursts synced to real digging paw-strokes (warm loam/snow clods, sniffing pollen, sleep breath!)
       if (a.state === 'dig' && a.fxTimer <= 0) {
         a.fxTimer = 0.11;
@@ -2209,17 +2298,30 @@ export function createAnimalSystem({
             );
           }
         }
-      } else if (a.species === 'horse' && a.action) {
-        // horse.glb base mesh (F00) is a clean 4-hooves-planted stance; morph frames F06-F08 are mid-air gallop gather.
-        // Blend weight smoothly to 0.0 (F00) whenever slow/resting/huddling so legs never freeze tucked mid-air!
-        const isResting = a.state === 'sleep' || a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest' || a.state === 'huddle_storm' || a.state === 'drink' || a.state === 'survey_graze';
-        const wantWeight = isResting ? 0.0 : clamp((a.speed - 0.55) / 1.45, 0.0, 1.0);
-        a.action.weight = THREE.MathUtils.lerp(a.action.weight ?? 0.0, wantWeight, Math.min(1, dt * 8.0));
-        if (wantWeight < 0.05) {
-          a.action.timeScale = 0.0;
-          if (a.action.weight < 0.03) a.action.time = 0.0;
+      } else if (a.species === 'horse' && a.clips) {
+        // Real 13-clip skeletal state machine with Stride Warping!
+        if (a.jumpY > 0.06) {
+          playHorseClip(a, 'Gallop_Jump', true, 1.0);
+        } else if (a.state === 'sleep') {
+          playHorseClip(a, 'Death', true, 1.0); // real folded lying-on-grass sleep pose!
+        } else if (a.state === 'sit' || a.state === 'shelter_rest' || a.state === 'shade_rest') {
+          // Pause Death clip cleanly halfway (mid-kneel tucked sternal rest) so horse genuinely kneels down!
+          playHorseClip(a, 'Death', true, 0.0);
+          const dc = a.clips.Death;
+          if (dc) {
+            const targetT = dc.getClip().duration * 0.56;
+            dc.time = THREE.MathUtils.lerp(dc.time, targetT, Math.min(1, dt * 6.0));
+          }
+        } else if (a.state === 'survey_graze' || a.state === 'drink') {
+          playHorseClip(a, 'Eating', false, 0.95);
+        } else if (a.state === 'dig' || a.state === 'sniff' || a.state === 'huddle_storm') {
+          playHorseClip(a, 'Idle_Headlow', false, 0.85);
+        } else if (a.speed > 3.6) {
+          playHorseClip(a, 'Gallop', false, clamp(a.speed / 4.8, 0.72, 1.38));
+        } else if (a.speed > 0.25) {
+          playHorseClip(a, 'Walk', false, clamp(a.speed / 2.2, 0.52, 1.52));
         } else {
-          a.action.timeScale = clamp(a.speed / 3.4, 0.72, 1.32);
+          playHorseClip(a, 'Idle', false, 1.0);
         }
       }
 

@@ -433,9 +433,13 @@ export function applyIslandTerrainShader(material, sharedUniforms) {
           vec2 rid = floor(ripCell);
           vec2 rf = fract(ripCell) - 0.5;
           float rnd = hash21(rid);
-          float cycle = fract(uTime * (0.75 + rainSplatter * 1.4) + rnd);
-          float rDist = length(rf - (vec2(hash21(rid + 4.1), hash21(rid + 9.7)) - 0.5) * 0.42);
-          float ring = sin((rDist - cycle * 0.46) * 44.0) * exp(-abs(rDist - cycle * 0.46) * 16.0) * (1.0 - cycle);
+          float rPhase = uTime * (0.75 + rainSplatter * 1.4) + rnd;
+          float rEpoch = floor(rPhase);
+          float cycle = fract(rPhase);
+          vec2 dropOff = (vec2(hash21(rid + rEpoch * 1.73 + 4.1), hash21(rid + rEpoch * 2.31 + 9.7)) - 0.5) * 0.68;
+          float rDist = length(rf - dropOff);
+          float ringGate = step(mix(0.62, 0.12, rainSplatter), hash21(rid + rEpoch * 3.17));
+          float ring = sin((rDist - cycle * 0.44) * 44.0) * exp(-abs(rDist - cycle * 0.44) * 16.0) * (1.0 - cycle) * ringGate;
           vec3 puddleN = normalize(vec3(ring * (0.28 + rainSplatter * 0.25), 1.0, ring * (0.28 + rainSplatter * 0.25)));
           vec3 Vw = normalize(cameraPosition - vWorldPos);
           // Raindrops break up grazing Fresnel glare so puddles never look like polished glass!
@@ -623,10 +627,13 @@ export function createWaterMaterial(sharedUniforms) {
         vec2 rCell = floor(ripG);
         vec2 rFrac = fract(ripG) - 0.5;
         float rRnd = hash21(rCell + 3.1);
-        float rCyc = fract(uTime * (0.55 + rainDensity * 1.35) + rRnd);
-        float rD = length(rFrac);
-        float ringGate = step(mix(0.55, 0.15, rainDensity), rRnd);
-        float splashRing = smoothstep(0.055, 0.0, abs(rD - rCyc * 0.46)) * (1.0 - rCyc) * ringGate;
+        float rPhase = uTime * (0.55 + rainDensity * 1.35) + rRnd;
+        float rEpoch = floor(rPhase);
+        float rCyc = fract(rPhase);
+        vec2 rOff = (vec2(hash21(rCell + rEpoch * 1.91 + 5.7), hash21(rCell + rEpoch * 2.63 + 11.3)) - 0.5) * 0.64;
+        float rD = length(rFrac - rOff);
+        float ringGate = step(mix(0.58, 0.14, rainDensity), hash21(rCell + rEpoch * 2.97 + 1.3));
+        float splashRing = smoothstep(0.055, 0.0, abs(rD - rCyc * 0.44)) * (1.0 - rCyc) * ringGate;
 
         vec3 col = mix(baseCol + causticGlow * vec3(0.28, 0.65, 0.62) * (1.0 - uNightFactor * 0.6), reflCol, fresnel * 0.76);
         col += uSunColor * spec * (1.0 - uNightFactor * 0.82);

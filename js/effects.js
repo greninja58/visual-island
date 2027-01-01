@@ -1262,11 +1262,22 @@ export function buildEffectsSystem(sharedUniforms, chimneyWorldPos, campfireWorl
         rainNear.mat.uniforms.uCamLocal.value.copy(camLocalPos);
         rainWide.mat.uniforms.uCamLocal.value.copy(camLocalPos);
       }
-      // Ground & pond splash crowns popping dynamically across terrain
+      // Ground & pond splash crowns popping dynamically across fresh random spots every cycle!
       gSplashMat.opacity = rIntensity * 0.36;
       for (let i = 0; i < SPLASH_GROUND_COUNT; i++) {
         const m = gSplashMeta[i];
         const cyc = (elapsed * m.sp + m.ph) % 1.0;
+        if (m.prevCyc !== undefined && cyc < m.prevCyc) {
+          // Cycle wrapped: jump this splash crown to a brand-new organic spot on the island!
+          const a = Math.random() * Math.PI * 2;
+          const rad = Math.sqrt(Math.random()) * getMainIslandRadiusAt(a) * 0.92;
+          m.x = Math.cos(a) * rad;
+          m.z = Math.sin(a) * rad;
+          m.y = Math.max(WATER_LEVEL + 0.03, sampleMainTopHeight(m.x, m.z) + 0.04);
+          m.sc = 0.55 + Math.random() * 0.85;
+          m.sp = 1.6 + Math.random() * 1.9;
+        }
+        m.prevCyc = cyc;
         const rad = cyc * m.sc * 1.45;
         const sVis = cyc < 0.78 ? rad * (1.0 - cyc * 0.3) : 0.0;
         _gsPos.set(m.x, m.y, m.z);

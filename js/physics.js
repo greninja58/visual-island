@@ -571,20 +571,75 @@ export async function createPhysicsWorld({
     springDebug.hitKind = null;
     springDebug.liftY = 0;
 
-    // 1. Keep camera cleanly above top terrain surface when hovering close to grass/paths (never sinks inside hill!)
-    if (_scOut.y > 0.2 && _scOut.y < 14.0) {
-      const topRay = new RAPIER.Ray({ x: _scOut.x, y: _scOut.y + 1.6, z: _scOut.z }, { x: 0, y: -1, z: 0 });
-      const topHit = world.castRayAndGetNormal(topRay, 2.25, true, undefined, undefined, undefined, undefined, (c) => terrainHandles.has(c.handle));
-      if (topHit && topHit.normal.y > 0.45) {
-        const surfY = _scOut.y + 1.6 - topHit.timeOfImpact;
-        // Only lift if camera is actually right inside / skimming the top grass skin (within 0.65m above or 1.4m below)
-        if (_scOut.y < surfY + minClearance && surfY - _scOut.y < 1.4) {
-          const lift = surfY + minClearance - _scOut.y;
-          _scOut.y += lift;
-          springDebug.liftY = lift;
+    // 1. Watertight all-5-island solid volume guard:
+    //    Prevents camera from EVER entering top hills, cliff overhangs, OR hollow underside rock cones!
+    const _topRay = new RAPIER.Ray({ x: _scOut.x, y: 34.0, z: _scOut.z }, { x: 0, y: -1, z: 0 });
+    const topHit = world.castRayAndGetNormal(_topRay, 72.0, true, undefined, undefined, undefined, undefined, (c) => terrainHandles.has(c.handle));
+    if (topHit && topHit.normal.y > 0.25) {
+      const hitHandle = topHit.collider.handle;
+      const topY = 34.0 - topHit.timeOfImpact;
+      if (_scOut.y < topY + minClearance) {
+        // Check underside rock face of the EXACT same island mesh so orbiting cleanly below the tip stays untouched!
+        const _botRay = new RAPIER.Ray({ x: _scOut.x, y: -42.0, z: _scOut.z }, { x: 0, y: 1, z: 0 });
+        const botHit = world.castRayAndGetNormal(_botRay, 76.0, true, undefined, undefined, undefined, undefined, (c) => c.handle === hitHandle);
+        const botY = (botHit && botHit.normal.y < -0.05) ? (-42.0 + botHit.timeOfImpact) : (topY - 2.2);
+        const insideShell = _scOut.y > (botY - minClearance) && topY > botY;
+
+        if (insideShell) {
+          const upDist = (topY + minClearance) - _scOut.y;
+          const dnDist = _scOut.y - (botY - minClearance - 0.25);
+
+          // Within 1.65m of top turf (or thin shard/stepping stone), smoothly lift over grass!
+          if (upDist <= 1.65 + minClearance || (topY - botY) < 3.5) {
+            if (upDist <= dnDist + 0.5) {
+              _scOut.y += upDist;
+              springDebug.liftY = upDist;
+              springDebug.hitKind = 'terrain_floor';
+            } else {
+              _scOut.y -= dnDist;
+              springDebug.hitKind = 'island_bottom';
+            }
+          } else {
+            // Deep inside an island's hollow underside shell: push out along nearest escape face
+            // (radial outward past the EXACT same island's sculpted rock wall vs vertical exit!)
+            let cx = 0, cz = 0, bestD2 = _scOut.x * _scOut.x + _scOut.z * _scOut.z;
+            if (islandOffsets) {
+              for (const key of ['east', 'west', 'north', 'southEast']) {
+                const off = islandOffsets[key];
+                if (!off) continue;
+                const d2 = (_scOut.x - off.x) ** 2 + (_scOut.z - off.z) ** 2;
+                if (d2 < bestD2) { bestD2 = d2; cx = off.x; cz = off.z; }
+              }
+            }
+            const rx = _scOut.x - cx;
+            const rz = _scOut.z - cz;
+            const curR = Math.hypot(rx, rz);
+            const dirX = curR > 1e-4 ? rx / curR : 0;
+            const dirZ = curR > 1e-4 ? rz / curR : 1;
+            const probeR = curR + 36.0;
+            const _radRay = new RAPIER.Ray(
+              { x: cx + dirX * probeR, y: _scOut.y, z: cz + dirZ * probeR },
+              { x: -dirX, y: 0, z: -dirZ }
+            );
+            const radHit = world.castRayAndGetNormal(_radRay, probeR + 2.0, true, undefined, undefined, undefined, undefined, (c) => c.handle === hitHandle);
+            const outerR = radHit ? Math.max(curR, probeR - radHit.timeOfImpact) : (curR + 2.0);
+            const outDist = (outerR + minClearance + 0.55) - curR;
+
+            if (outDist <= upDist && outDist <= dnDist) {
+              _scOut.x = cx + dirX * (outerR + minClearance + 0.55);
+              _scOut.z = cz + dirZ * (outerR + minClearance + 0.55);
+              springDebug.hitKind = 'island_wall';
+            } else if (upDist <= dnDist) {
+              _scOut.y += upDist;
+              springDebug.liftY = upDist;
+              springDebug.hitKind = 'terrain_floor';
+            } else {
+              _scOut.y -= dnDist;
+              springDebug.hitKind = 'island_bottom';
+            }
+          }
           springDebug.hitToi = topHit.timeOfImpact;
           springDebug.hitDot = topHit.normal.y;
-          springDebug.hitKind = 'terrain_floor';
         }
       }
     }

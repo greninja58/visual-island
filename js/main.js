@@ -170,7 +170,12 @@ islandRoot.add(fx.group);
 scene.add(fx.worldFXGroup);
 
 // 3D HRTF Spatial Audio & Adaptive Time-of-Day BGM Engine
-const audio = createSpatialAudioEngine();
+const audio = createSpatialAudioEngine({
+  onStateChange: (label) => {
+    const el = document.querySelector('#audio-readout');
+    if (el) el.textContent = label;
+  },
+});
 
 // Lightweight Data-Driven Elemental Physics & Chemistry Engine (Fire · Water · Air · Stone · Flora)
 const elemReadoutEl = document.querySelector('#elem-readout');
@@ -758,15 +763,22 @@ function toggleAudio(forceState, silent = false) {
   audio.setEnabled(next);
   btnAudio?.classList.toggle('active', next);
   if (btnAudio) btnAudio.textContent = next ? 'Sound On' : 'Sound Off';
-  if (audioReadout) audioReadout.textContent = next ? 'HRTF Active' : 'Muted';
+  if (audioReadout) audioReadout.textContent = next ? (audio.isRunning() ? 'HRTF Active' : 'Tap for Sound') : 'Muted';
   if (!silent) showToast(next ? '3D HRTF Spatial Audio & BGM enabled (best on headphones)' : 'Audio muted');
 }
 btnAudio?.addEventListener('click', () => toggleAudio());
-// Enable spatial audio by default and unlock Web Audio cleanly on first user gesture
+// Enable spatial audio by default and unlock cleanly on ANY cross-browser user gesture (+ tab visibility return!)
 toggleAudio(true, true);
-for (const ev of ['pointerdown', 'keydown', 'touchstart']) {
-  window.addEventListener(ev, () => audio.resumeIfNeeded(), { once: true, passive: true });
+function unlockAudioGesture() { audio.resumeIfNeeded(); }
+for (const ev of ['pointerdown', 'pointerup', 'click', 'keydown', 'touchstart']) {
+  window.addEventListener(ev, unlockAudioGesture, { passive: true });
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && audio.isEnabled()) audio.resumeIfNeeded();
+});
+document.querySelectorAll('.chip, .pill-btn').forEach((el) => {
+  if (el.id !== 'btn-audio') el.addEventListener('click', () => audio.playUIClick?.());
+});
 for (const bus of ['master', 'music', 'ambience', 'sfx']) {
   document.querySelector(`#vol-${bus}`)?.addEventListener('input', (e) => {
     audio.setBusVolume(bus, parseFloat(e.target.value));
@@ -1277,13 +1289,17 @@ renderer.setAnimationLoop((now) => {
   windStrength = THREE.MathUtils.lerp(windStrength, baseWindStrength + targetSeason.windBoost, 1 - Math.exp(-rawDt * 1.1));
   sharedUniforms.uWind.value = windStrength;
 
-  // Periodic soft lightning flash during Typhoon
+  // Periodic soft lightning flash during Typhoon + realistic speed-of-sound thunder sync delay!
   if (weatherState.storm > 0.45 && isPlaying) {
     lightningCooldown -= rawDt;
     if (lightningCooldown <= 0) {
       lightningFlash = 0.85 + Math.random() * 0.35;
       lightningCooldown = 4.2 + Math.random() * 5.8;
-      if (audio.isEnabled()) audio.playThunder(0.7 + Math.random() * 0.3);
+      if (audio.isEnabled()) {
+        const delayMs = 220 + Math.random() * 560;
+        const pwr = 0.72 + Math.random() * 0.28;
+        setTimeout(() => { if (audio.isEnabled()) audio.playThunder(pwr); }, delayMs);
+      }
     }
   }
   lightningFlash = Math.max(0, lightningFlash - rawDt * 3.4);
@@ -1442,19 +1458,24 @@ renderer.setAnimationLoop((now) => {
       Math.sin(walkPitch),
       -Math.cos(walkYaw) * Math.cos(walkPitch)
     );
-    // Surface-aware Walk Mode footsteps & jump landing thud
+    // Surface-aware Walk Mode 3-layer footsteps & jump landing thud (snow / water / wood / stone / grass!)
     const movedStep = Math.hypot(localEye.x - lastFootPos.x, localEye.z - lastFootPos.z);
     lastFootPos.copy(localEye);
+    const getWalkSurface = () => {
+      if (weatherState.snowAccum > 0.28) return 'snow';
+      if (Math.abs(localEye.x) > 11.5) return 'wood';
+      if (weatherState.rain > 0.38 && samplePathMask(localEye.x, localEye.z) < 0.25) return 'water';
+      return samplePathMask(localEye.x, localEye.z) > 0.3 ? 'stone' : 'grass';
+    };
     if (physicsWorld.player.onGround && movedStep > 0.01 && movedStep < 2.0) {
       stepDistAccum += movedStep;
       if (stepDistAccum >= 1.55) {
         stepDistAccum = 0;
-        const surf = samplePathMask(localEye.x, localEye.z) > 0.3 ? 'stone' : (Math.abs(localEye.x) > 11.5 ? 'wood' : 'grass');
-        audio.playFootstep(surf, 0.8);
+        audio.playFootstep(getWalkSurface(), 0.82);
       }
     }
     if (!wasOnGround && physicsWorld.player.onGround) {
-      audio.playFootstep('stone', 1.15);
+      audio.playFootstep(getWalkSurface(), 1.18);
     }
     wasOnGround = physicsWorld.player.onGround;
 

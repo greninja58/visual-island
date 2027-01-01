@@ -60,37 +60,62 @@ function createSkyReverbIR(ctx, duration = 2.4, decay = 2.6) {
   return ir;
 }
 
-export function createSpatialAudioEngine() {
+export function createSpatialAudioEngine({ onStateChange } = {}) {
   let ctx = null;
   let initialized = false;
   let enabled = false;
 
-  // Bus nodes
-  let masterGain, limiter, musicBus, musicDuck, ambienceBus, sfxBus, reverbSend, reverbNode;
+  // Bus nodes (Master <- Limiter <- { Music(duck+HPF+mudCut), Ambience(duck+HPF), SFX(HPF), SkyReverb })
+  let masterGain, limiter, musicBus, musicDuck, ambienceBus, ambienceDuck, sfxBus, reverbSend, reverbNode;
 
   // Spatial anchor panners
   let mainFallsPanner, northFallsPanner, tarnPanner, campfirePanner, windmillPanner, shrinePanner, cricketPanner;
   let windGainL, windGainR, windFilterL, windFilterR;
   let leafRustleGainL, leafRustleGainR, leafRustleFilter;
-  let rainGainL, rainGainR, stormGain;
+  let rainLowGain, rainGainL, rainGainR, rainHighGain, stormGain, winterWhistleGain, howlGain, howlFilter;
+  let fireMidGain, mainFallsMistGain;
   let padFilter, bassOsc, delaySend;
   let birdChirpTimer = 1.6;
   let owlTimer = 6.5;
   let splashPlopTimer = 2.2;
+  let dripTimer = 0.45;
   let crackleTimer = 0.2;
   let cricketTimer = 0.6;
   let thunderTimer = 4.2;
   let chordTimer = 9.5;
   let chordIdx = 0;
   let bellCooldown = 0;
-  let sailPrevAngle = 0;
+  let prevBellAbs = 0;
+  let prevSailHalfSin = 0;
   let bgmTimer = 0.8;
   let bgmStep = 0;
   let padOscs = [];
   let padGain = null;
   let noiseWhite, noisePink, noiseBrown;
 
-  const volumes = { master: 0.78, music: 0.52, ambience: 0.82, sfx: 0.9 };
+  const volumes = { master: 0.78, music: 0.48, ambience: 0.80, sfx: 0.92 };
+
+  function notifyState() {
+    if (!onStateChange) return;
+    if (!enabled) onStateChange('Muted');
+    else if (!ctx || ctx.state !== 'running') onStateChange('Tap for Sound');
+    else onStateChange('HRTF Active');
+  }
+
+  function fadeMasterIn(dur = 0.14) {
+    if (!ctx || !masterGain) return;
+    const t = ctx.currentTime;
+    const target = sliderToGain(volumes.master);
+    masterGain.gain.cancelScheduledValues(t);
+    masterGain.gain.setValueAtTime(Math.max(0.0001, masterGain.gain.value), t);
+    masterGain.gain.setTargetAtTime(target, t, dur);
+  }
+
+  function cleanupAfter(lastNode, panner) {
+    lastNode.onended = () => {
+      try { panner.disconnect(); } catch {}
+    };
+  }
 
   // Harmonic palettes & 4-bar Ghibli-inspired chord progressions (Hz)
   const SCALES = {
@@ -169,32 +194,50 @@ export function createSpatialAudioEngine() {
 
     // Master Limiter prevents clipping when many collisions + waterfall + BGM sum together
     limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -6;
-    limiter.knee.value = 12;
-    limiter.ratio.value = 8;
-    limiter.attack.value = 0.004;
-    limiter.release.value = 0.14;
+    limiter.threshold.value = -4;
+    limiter.knee.value = 6;
+    limiter.ratio.value = 10;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.16;
 
+    // Start muted at 0.0001 and smoothly fade in on user gesture (ZERO startup click/pop!)
     masterGain = ctx.createGain();
-    masterGain.gain.value = sliderToGain(volumes.master);
+    masterGain.gain.value = 0.0001;
     limiter.connect(masterGain);
     masterGain.connect(ctx.destination);
 
-    // Group buses
+    ctx.onstatechange = () => {
+      if (ctx.state === 'running' && enabled) fadeMasterIn(0.14);
+      notifyState();
+    };
+
+    // High-pass sub cleanup keeps headphone mixes crisp and un-muddied
+    const musicHpf = ctx.createBiquadFilter();
+    musicHpf.type = 'highpass'; musicHpf.frequency.value = 110;
     musicDuck = ctx.createGain();
     musicDuck.gain.value = 1.0;
     musicBus = ctx.createGain();
-    musicBus.gain.value = sliderToGain(volumes.music) * 0.42;
-    musicBus.connect(musicDuck);
+    musicBus.gain.value = sliderToGain(volumes.music) * 0.36;
+    musicBus.connect(musicHpf);
+    musicHpf.connect(musicDuck);
     musicDuck.connect(limiter);
 
+    const ambHpf = ctx.createBiquadFilter();
+    ambHpf.type = 'highpass'; ambHpf.frequency.value = 34;
+    ambienceDuck = ctx.createGain();
+    ambienceDuck.gain.value = 1.0;
     ambienceBus = ctx.createGain();
     ambienceBus.gain.value = sliderToGain(volumes.ambience);
-    ambienceBus.connect(limiter);
+    ambienceBus.connect(ambHpf);
+    ambHpf.connect(ambienceDuck);
+    ambienceDuck.connect(limiter);
 
+    const sfxHpf = ctx.createBiquadFilter();
+    sfxHpf.type = 'highpass'; sfxHpf.frequency.value = 38;
     sfxBus = ctx.createGain();
     sfxBus.gain.value = sliderToGain(volumes.sfx);
-    sfxBus.connect(limiter);
+    sfxBus.connect(sfxHpf);
+    sfxHpf.connect(limiter);
 
     // Subtle open-air convolution reverb send for distance realism in headphones
     reverbNode = ctx.createConvolver();
@@ -209,29 +252,31 @@ export function createSpatialAudioEngine() {
     noiseBrown = createNoiseBuffer(ctx, 4.0, 'brown');
 
     // === 1. Spatial HRTF Ambience Emitters ===
-    // Main Waterfall roar (3 layered bands: deep body + mid rushing weight + foamy mist hiss)
+    // Main Waterfall roar (4 layered bands: deep body + mid rushing weight + foamy wash + high mist spray)
     mainFallsPanner = makeHRTFPanner(7.5, 0.85, 130);
     mainFallsPanner.connect(ambienceBus);
     mainFallsPanner.connect(reverbSend);
-    startLoopNoise(noiseBrown, 'lowpass', 360, 0.7, 0.46, mainFallsPanner);
-    startLoopNoise(noisePink, 'bandpass', 620, 0.65, 0.24, mainFallsPanner);
-    startLoopNoise(noisePink, 'bandpass', 1250, 0.55, 0.20, mainFallsPanner);
+    startLoopNoise(noiseBrown, 'lowpass', 360, 0.7, 0.44, mainFallsPanner);
+    startLoopNoise(noisePink, 'bandpass', 620, 0.65, 0.22, mainFallsPanner);
+    startLoopNoise(noisePink, 'bandpass', 1250, 0.55, 0.18, mainFallsPanner);
+    mainFallsMistGain = startLoopNoise(noiseWhite, 'highpass', 3200, 0.5, 0.055, mainFallsPanner).g;
 
     // Secondary North Cascade trickle
     northFallsPanner = makeHRTFPanner(5.0, 1.15, 95);
     northFallsPanner.connect(ambienceBus);
     northFallsPanner.connect(reverbSend);
-    startLoopNoise(noisePink, 'bandpass', 1480, 0.75, 0.16, northFallsPanner);
+    startLoopNoise(noisePink, 'bandpass', 1480, 0.75, 0.15, northFallsPanner);
 
     // Winding Tarn stream babble
     tarnPanner = makeHRTFPanner(4.5, 1.15, 70);
     tarnPanner.connect(ambienceBus);
-    startLoopNoise(noisePink, 'bandpass', 920, 1.1, 0.14, tarnPanner);
+    startLoopNoise(noisePink, 'bandpass', 920, 1.1, 0.13, tarnPanner);
 
-    // Campfire warm low crackle bed
+    // Campfire warm 3-layer bed (low roar + mid flame flutter + discrete resin crackles)
     campfirePanner = makeHRTFPanner(3.2, 1.35, 55);
     campfirePanner.connect(ambienceBus);
     startLoopNoise(noiseBrown, 'lowpass', 240, 0.8, 0.22, campfirePanner);
+    fireMidGain = startLoopNoise(noisePink, 'bandpass', 760, 1.2, 0.045, campfirePanner).g;
 
     // Windmill gentle sail-creak & air anchor
     windmillPanner = makeHRTFPanner(6.5, 1.0, 85);
@@ -278,17 +323,22 @@ export function createSpatialAudioEngine() {
     lrPanL.connect(ambienceBus);
     lrPanR.connect(ambienceBus);
 
-    // === 2b. Stereo Rainfall & Typhoon Gale Layers ===
+    // === 2b. 3-Layer Stereo Rainfall, Winter Frost Whistle & Typhoon Gale Howl ===
+    rainLowGain = startLoopNoise(noiseBrown, 'lowpass', 460, 0.6, 0.0, ambienceBus).g;
     const rainPannerL = ctx.createStereoPanner();
-    rainPannerL.pan.value = -0.58;
+    rainPannerL.pan.value = -0.62;
     const rainPannerR = ctx.createStereoPanner();
-    rainPannerR.pan.value = 0.58;
-    rainGainL = startLoopNoise(noisePink, 'bandpass', 1850, 0.45, 0.0, rainPannerL).g;
-    rainGainR = startLoopNoise(noisePink, 'bandpass', 2150, 0.45, 0.0, rainPannerR).g;
+    rainPannerR.pan.value = 0.62;
+    rainGainL = startLoopNoise(noisePink, 'bandpass', 1850, 0.48, 0.0, rainPannerL).g;
+    rainGainR = startLoopNoise(noisePink, 'bandpass', 2180, 0.48, 0.0, rainPannerR).g;
     rainPannerL.connect(ambienceBus);
     rainPannerR.connect(ambienceBus);
+    rainHighGain = startLoopNoise(noiseWhite, 'highpass', 4800, 0.5, 0.0, ambienceBus).g;
 
-    stormGain = startLoopNoise(noiseBrown, 'lowpass', 240, 0.65, 0.0, ambienceBus).g;
+    stormGain = startLoopNoise(noiseBrown, 'lowpass', 190, 0.65, 0.0, ambienceBus).g;
+    const howlObj = startLoopNoise(noisePink, 'bandpass', 460, 3.2, 0.0, ambienceBus);
+    howlFilter = howlObj.flt; howlGain = howlObj.g;
+    winterWhistleGain = startLoopNoise(noisePink, 'bandpass', 980, 2.8, 0.0, ambienceBus).g;
 
     // === 3. Adaptive Warm Ambient BGM Pad + Bowed Bass Drone + Sky Shimmer Delay ===
     padGain = ctx.createGain();
@@ -342,11 +392,24 @@ export function createSpatialAudioEngine() {
   function setEnabled(on) {
     if (on) {
       if (!initialized) init();
-      if (ctx && ctx.state === 'suspended') ctx.resume();
       enabled = true;
+      if (ctx) {
+        if (ctx.state === 'suspended') {
+          ctx.resume().then(() => { if (enabled) fadeMasterIn(0.14); notifyState(); }).catch(() => notifyState());
+        } else if (ctx.state === 'running') {
+          fadeMasterIn(0.12);
+        }
+      }
+      notifyState();
     } else {
       enabled = false;
-      if (ctx && ctx.state === 'running') ctx.suspend();
+      if (ctx && masterGain && ctx.state === 'running') {
+        const t = ctx.currentTime;
+        masterGain.gain.cancelScheduledValues(t);
+        masterGain.gain.setTargetAtTime(0.0001, t, 0.04);
+        setTimeout(() => { if (!enabled && ctx.state === 'running') ctx.suspend(); }, 180);
+      }
+      notifyState();
     }
   }
 
@@ -356,17 +419,22 @@ export function createSpatialAudioEngine() {
     const t = ctx.currentTime;
     const g = sliderToGain(volumes[bus]);
     if (bus === 'master') masterGain.gain.setTargetAtTime(g, t, 0.04);
-    else if (bus === 'music') musicBus.gain.setTargetAtTime(g * 0.42, t, 0.04);
+    else if (bus === 'music') musicBus.gain.setTargetAtTime(g * 0.36, t, 0.04);
     else if (bus === 'ambience') ambienceBus.gain.setTargetAtTime(g, t, 0.04);
     else if (bus === 'sfx') sfxBus.gain.setTargetAtTime(g, t, 0.04);
   }
 
-  function duckMusic(dipGain = 0.62, holdSec = 0.45) {
+  function duckMusic(dipGain = 0.62, holdSec = 0.45, ambDip = 1.0) {
     if (!enabled || !ctx || !musicDuck) return;
     const t = ctx.currentTime;
     musicDuck.gain.cancelScheduledValues(t);
     musicDuck.gain.setTargetAtTime(dipGain, t, 0.02);
-    musicDuck.gain.setTargetAtTime(1.0, t + holdSec, 0.42);
+    musicDuck.gain.setTargetAtTime(1.0, t + holdSec, 0.48);
+    if (ambienceDuck && ambDip < 0.99) {
+      ambienceDuck.gain.cancelScheduledValues(t);
+      ambienceDuck.gain.setTargetAtTime(ambDip, t, 0.025);
+      ambienceDuck.gain.setTargetAtTime(1.0, t + holdSec, 0.55);
+    }
   }
 
   // Play a delicate plucked harp/kalimba or crystalline winter celesta note feeding sky delay + reverb
@@ -669,23 +737,112 @@ export function createSpatialAudioEngine() {
     setTimeout(() => { try { pan.disconnect(); } catch {} }, 850);
   }
 
-  // Soft surface-aware footstep SFX in Walk Mode
+  // 3-Layer tactile surface-aware footstep foley (grass / stone / wood / snow / water!)
   function playFootstep(surface = 'grass', strength = 0.7) {
     if (!enabled || !ctx) return;
     const t = ctx.currentTime;
-    const pv = 0.9 + Math.random() * 0.22;
+    const pv = 0.90 + Math.random() * 0.22;
+    // Layer 1: soft heel body thump
+    const heel = ctx.createOscillator();
+    heel.type = 'sine';
+    heel.frequency.setValueAtTime((surface === 'wood' ? 145 : surface === 'stone' ? 165 : 95) * pv, t);
+    heel.frequency.exponentialRampToValueAtTime(38, t + 0.055);
+    const hg = ctx.createGain();
+    hg.gain.setValueAtTime((surface === 'snow' ? 0.045 : surface === 'wood' ? 0.11 : 0.075) * strength, t);
+    hg.gain.exponentialRampToValueAtTime(0.0001, t + 0.065);
+    heel.connect(hg); hg.connect(sfxBus);
+    heel.start(t); heel.stop(t + 0.075);
+
+    // Layer 2: mid texture crunch / scuff
     const ns = ctx.createBufferSource();
-    ns.buffer = surface === 'grass' ? noisePink : noiseWhite;
+    ns.buffer = (surface === 'grass' || surface === 'snow') ? noisePink : noiseWhite;
     const flt = ctx.createBiquadFilter();
     flt.type = 'bandpass';
-    flt.frequency.value = surface === 'stone' ? 1400 * pv : surface === 'wood' ? 520 * pv : 760 * pv;
-    flt.Q.value = surface === 'grass' ? 0.9 : 2.2;
+    flt.frequency.value = (surface === 'stone' ? 1480 : surface === 'wood' ? 540 : surface === 'snow' ? 2350 : surface === 'water' ? 1150 : 780) * pv;
+    flt.Q.value = surface === 'snow' ? 1.8 : surface === 'grass' ? 0.9 : 2.1;
+    const g = ctx.createGain();
+    const dur = surface === 'snow' ? 0.125 : surface === 'water' ? 0.145 : surface === 'grass' ? 0.095 : 0.062;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime((surface === 'snow' ? 0.095 : surface === 'water' ? 0.11 : 0.075) * strength, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    ns.connect(flt); flt.connect(g); g.connect(sfxBus);
+    ns.start(t, Math.random() * 2.0, dur + 0.03);
+
+    // Layer 3: wet puddle splash shimmer or high frost crunch sparkle
+    if (surface === 'water' || surface === 'snow') {
+      const sp = ctx.createBufferSource();
+      sp.buffer = noiseWhite;
+      const sf = ctx.createBiquadFilter();
+      sf.type = 'highpass'; sf.frequency.value = surface === 'water' ? 3200 : 4200;
+      const sg = ctx.createGain();
+      sg.gain.setValueAtTime(0.0001, t + 0.005);
+      sg.gain.linearRampToValueAtTime(0.045 * strength, t + 0.015);
+      sg.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+      sp.connect(sf); sf.connect(sg); sg.connect(sfxBus);
+      sp.start(t + 0.005, Math.random() * 2.0, 0.13);
+    }
+  }
+
+  // Tactile spatial foley synced to Fox paw-strike soil digging!
+  function playDigFoley(worldPos, surface = 'dirt') {
+    if (!enabled || !ctx) return;
+    const t = ctx.currentTime;
+    const pv = 0.88 + Math.random() * 0.24;
+    const pan = makeHRTFPanner(3.6, 1.25, 48);
+    setNodePos(pan, worldPos);
+    pan.connect(sfxBus);
+    const ns = ctx.createBufferSource();
+    ns.buffer = surface === 'snow' ? noisePink : noiseWhite;
+    const flt = ctx.createBiquadFilter();
+    flt.type = 'bandpass';
+    flt.frequency.setValueAtTime((surface === 'snow' ? 1900 : surface === 'mud' ? 640 : 980) * pv, t);
+    flt.frequency.exponentialRampToValueAtTime((surface === 'snow' ? 920 : 420) * pv, t + 0.11);
+    flt.Q.value = surface === 'snow' ? 1.5 : 1.1;
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.08 * strength, t + 0.006);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + (surface === 'grass' ? 0.095 : 0.065));
-    ns.connect(flt); flt.connect(g); g.connect(sfxBus);
-    ns.start(t, Math.random() * 2.0, 0.12);
+    g.gain.linearRampToValueAtTime(0.115, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+    ns.connect(flt); flt.connect(g); g.connect(pan);
+    ns.start(t, Math.random() * 2.5, 0.14);
+    cleanupAfter(ns, pan);
+  }
+
+  // Spatial paw pad / horse hoof foley synced to exact animal stride!
+  function playAnimalStep(worldPos, species = 'fox', surface = 'grass') {
+    if (!enabled || !ctx) return;
+    const t = ctx.currentTime;
+    const pv = 0.90 + Math.random() * 0.20;
+    const isHorse = species === 'horse';
+    const pan = makeHRTFPanner(3.2, 1.35, 38);
+    setNodePos(pan, worldPos);
+    pan.connect(sfxBus);
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    const f0 = (isHorse ? (surface === 'wood' ? 240 : 190) : 130) * pv;
+    osc.frequency.setValueAtTime(f0, t);
+    osc.frequency.exponentialRampToValueAtTime(f0 * 0.42, t + (isHorse ? 0.065 : 0.04));
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(isHorse ? 0.095 : 0.038, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + (isHorse ? 0.075 : 0.048));
+    osc.connect(g); g.connect(pan);
+    osc.start(t); osc.stop(t + 0.085);
+    cleanupAfter(osc, pan);
+  }
+
+  // Gentle wooden-pebble tactile click for HUD buttons
+  function playUIClick() {
+    if (!enabled || !ctx || ctx.state !== 'running') return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(620 + Math.random() * 80, t);
+    osc.frequency.exponentialRampToValueAtTime(340, t + 0.032);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.048, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.042);
+    osc.connect(g); g.connect(sfxBus);
+    osc.start(t); osc.stop(t + 0.048);
   }
 
   // Sweeping stereo Wind Gust SFX
@@ -709,28 +866,58 @@ export function createSpatialAudioEngine() {
     duckMusic(0.6, 0.7);
   }
 
-  // Distant rolling thunder rumble triggered by Typhoon lightning or ambience timer
+  // 3-layer thunder: electrical crack + mid rolling body + sub-bass canyon boom!
   function playThunder(strength = 0.75) {
     if (!enabled || !ctx) return;
     const t = ctx.currentTime;
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = (Math.random() - 0.5) * 1.1;
+    pan.connect(ambienceBus);
+    pan.connect(reverbSend);
+
+    // Layer 1: crisp lightning snap crack (45ms)
+    const crack = ctx.createBufferSource();
+    crack.buffer = noiseWhite;
+    const cf = ctx.createBiquadFilter();
+    cf.type = 'bandpass'; cf.frequency.value = 1650; cf.Q.value = 0.85;
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(0.0001, t);
+    cg.gain.linearRampToValueAtTime(0.24 * strength, t + 0.012);
+    cg.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+    crack.connect(cf); cf.connect(cg); cg.connect(pan);
+    crack.start(t, Math.random() * 1.5, 0.25);
+
+    // Layer 2: mid rolling thunder body
+    const body = ctx.createBufferSource();
+    body.buffer = noisePink;
+    const bf = ctx.createBiquadFilter();
+    bf.type = 'bandpass';
+    bf.frequency.setValueAtTime(340, t);
+    bf.frequency.exponentialRampToValueAtTime(110, t + 2.2);
+    bf.Q.value = 0.65;
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(0.0001, t + 0.04);
+    bg.gain.linearRampToValueAtTime(0.28 * strength, t + 0.22);
+    bg.gain.exponentialRampToValueAtTime(0.0001, t + 2.5);
+    body.connect(bf); bf.connect(bg); bg.connect(pan);
+    body.start(t + 0.04, Math.random() * 1.5, 2.6);
+
+    // Layer 3: sub-bass canyon boom
     const ns = ctx.createBufferSource();
     ns.buffer = noiseBrown;
     const flt = ctx.createBiquadFilter();
     flt.type = 'lowpass';
-    flt.frequency.setValueAtTime(160, t);
-    flt.frequency.exponentialRampToValueAtTime(52, t + 2.8);
+    flt.frequency.setValueAtTime(115, t);
+    flt.frequency.exponentialRampToValueAtTime(42, t + 3.2);
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.45 * strength, t + 0.14);
-    g.gain.exponentialRampToValueAtTime(0.18 * strength, t + 0.9);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 3.4);
-    const pan = ctx.createStereoPanner();
-    pan.pan.value = (Math.random() - 0.5) * 1.1;
+    g.gain.linearRampToValueAtTime(0.46 * strength, t + 0.16);
+    g.gain.exponentialRampToValueAtTime(0.16 * strength, t + 1.0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 3.6);
     ns.connect(flt); flt.connect(g); g.connect(pan);
-    pan.connect(ambienceBus);
-    pan.connect(reverbSend);
-    ns.start(t, Math.random() * 1.2, 3.6);
-    duckMusic(0.55, 1.3);
+    ns.start(t, Math.random() * 1.2, 3.8);
+    cleanupAfter(ns, pan);
+    duckMusic(0.52, 1.4, 0.76);
   }
 
   // Per-frame listener orientation + spatial emitters + adaptive BGM scheduler
@@ -793,13 +980,36 @@ export function createSpatialAudioEngine() {
       leafRustleFilter.frequency.setTargetAtTime(2100 + wind * 420 + stormAmt * 550, t, 0.3);
     }
 
-    const rGain = Math.min(1, rainAmt + stormAmt * 0.72) * 0.26;
+    const rMix = Math.min(1, rainAmt + stormAmt * 0.72);
+    if (rainLowGain) rainLowGain.gain.setTargetAtTime(rMix * 0.22, t, 0.28);
     if (rainGainL && rainGainR) {
+      const rGain = rMix * 0.24;
       rainGainL.gain.setTargetAtTime(rGain, t, 0.28);
       rainGainR.gain.setTargetAtTime(rGain * (0.94 + 0.1 * Math.sin(elapsed * 0.7)), t, 0.28);
     }
-    if (stormGain) {
-      stormGain.gain.setTargetAtTime(stormAmt * 0.42, t, 0.3);
+    if (rainHighGain) rainHighGain.gain.setTargetAtTime(rMix * 0.085, t, 0.30);
+    if (stormGain) stormGain.gain.setTargetAtTime(stormAmt * 0.42, t, 0.3);
+    if (howlGain && howlFilter) {
+      howlGain.gain.setTargetAtTime(stormAmt * 0.075, t, 0.35);
+      howlFilter.frequency.setTargetAtTime(340 + Math.sin(elapsed * 0.48) * 160 + wind * 80, t, 0.32);
+    }
+    if (winterWhistleGain) {
+      winterWhistleGain.gain.setTargetAtTime(snowAmt * (0.025 + Math.sin(elapsed * 0.32) * 0.012), t, 0.45);
+    }
+    if (fireMidGain) {
+      fireMidGain.gain.setTargetAtTime(0.036 + Math.sin(elapsed * 7.2) * 0.012, t, 0.08);
+    }
+    if (mainFallsMistGain) {
+      mainFallsMistGain.gain.setTargetAtTime(Math.max(0.02, 0.058 * (1.0 - snowAmt * 0.45)), t, 0.5);
+    }
+    // Discrete raindrop puddle/leaf drip plinks during Monsoon
+    dripTimer -= dt;
+    if (rMix > 0.28 && dripTimer <= 0 && positions?.tarn) {
+      playWaterPlop(
+        { x: positions.tarn.x + (Math.random() - 0.5) * 14, y: positions.tarn.y + 0.2, z: positions.tarn.z + (Math.random() - 0.5) * 14 },
+        0.22 + Math.random() * 0.24
+      );
+      dripTimer = (0.18 + Math.random() * 0.42) / Math.max(0.35, rMix);
     }
     thunderTimer -= dt;
     if (stormAmt > 0.45 && thunderTimer <= 0) {
@@ -807,26 +1017,33 @@ export function createSpatialAudioEngine() {
       thunderTimer = 5.5 + Math.random() * 6.5;
     }
 
-    // 4. Windmill rhythmic sail whoosh every quarter turn
-    if (typeof sailAngle === 'number' && Math.abs(sailAngle - sailPrevAngle) >= Math.PI * 0.5) {
-      sailPrevAngle = sailAngle;
-      const ns = ctx.createBufferSource();
-      ns.buffer = noisePink;
-      const flt = ctx.createBiquadFilter();
-      flt.type = 'lowpass'; flt.frequency.value = 420;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.045 * Math.min(1.5, 0.5 + wind * 0.5), t + 0.08);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.26);
-      ns.connect(flt); flt.connect(g); g.connect(windmillPanner);
-      ns.start(t, Math.random() * 2.0, 0.3);
+    // 4. Windmill sail whoosh synced to exact blade zero-crossing + soft wooden creak
+    if (typeof sailAngle === 'number') {
+      const sVal = Math.sin(sailAngle * 2.0);
+      if (prevSailHalfSin < 0 && sVal >= 0 || (prevSailHalfSin > 0 && sVal <= 0)) {
+        const ns = ctx.createBufferSource();
+        ns.buffer = noisePink;
+        const flt = ctx.createBiquadFilter();
+        flt.type = 'bandpass'; flt.frequency.value = 340 + wind * 95; flt.Q.value = 1.1;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.052 * Math.min(1.5, 0.45 + wind * 0.52), t + 0.08);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
+        ns.connect(flt); flt.connect(g); g.connect(windmillPanner);
+        ns.start(t, Math.random() * 2.0, 0.32);
+      }
+      prevSailHalfSin = sVal;
     }
 
-    // 5. Outpost brass wind-bell gently rings near swing peak
+    // 5. Outpost brass wind-bell synced to exact swing apex crossing
     bellCooldown -= dt;
-    if (typeof bellAngle === 'number' && Math.abs(bellAngle) > 0.085 && bellCooldown <= 0 && positions?.bell) {
-      playWindBell(positions.bell, 0.35 + Math.min(0.65, wind * 0.3));
-      bellCooldown = 3.8 + Math.random() * 4.5;
+    if (typeof bellAngle === 'number' && positions?.bell) {
+      const curAbs = Math.abs(bellAngle);
+      if (prevBellAbs >= 0.072 && curAbs < prevBellAbs && bellCooldown <= 0) {
+        playWindBell(positions.bell, 0.36 + Math.min(0.62, wind * 0.28));
+        bellCooldown = 2.6 + Math.random() * 2.8;
+      }
+      prevBellAbs = curAbs;
     }
 
     // 6. Spatial bird chirps (daytime) vs soft cricket chirps (nighttime)
@@ -1029,12 +1246,18 @@ export function createSpatialAudioEngine() {
     init,
     setEnabled,
     resumeIfNeeded: () => {
-      if (enabled && ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+      if (enabled && ctx && ctx.state === 'suspended') {
+        ctx.resume().then(() => { if (enabled) fadeMasterIn(0.14); notifyState(); }).catch(() => notifyState());
+      }
     },
     isEnabled: () => enabled,
+    isRunning: () => Boolean(ctx && ctx.state === 'running'),
     setBusVolume,
     playImpact,
     playFootstep,
+    playDigFoley,
+    playAnimalStep,
+    playUIClick,
     playWindGust,
     playWaterPlop,
     playThunder,

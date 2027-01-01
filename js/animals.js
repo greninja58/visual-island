@@ -1209,6 +1209,10 @@ export function createAnimalSystem({
             a.state = 'dabble';
             a.stateTimer = 2.2 + rng() * 1.5;
             a.dipTimer = 1.6;
+            if (audio?.isEnabled?.()) {
+              _wPos.copy(a.pos); parentGroup.localToWorld(_wPos);
+              audio.playWaterPlop?.(_wPos, 0.72);
+            }
           } else {
             a.state = 'swim';
             a.stateTimer = 4 + rng() * 6;
@@ -1945,6 +1949,10 @@ export function createAnimalSystem({
         const snoutZ = holeZ + rightZ * pawSide;
         // Carve & widen a persistent overturned soil hollow right beneath the digging paws!
         digOrDeepenHole(holeX, holeZ, a.info, 0.14, a.heading);
+        if (audio?.isEnabled?.()) {
+          _wPos.set(holeX, gy, holeZ); parentGroup.localToWorld(_wPos);
+          audio.playDigFoley?.(_wPos, snowAccum > 0.25 ? 'snow' : rain > 0.3 ? 'mud' : 'dirt');
+        }
         for (let k = 0; k < 2; k++) {
           emitParticle(
             snoutX + (rng() - 0.5) * 0.28,
@@ -2096,8 +2104,8 @@ export function createAnimalSystem({
         }
       }
 
-      // #16 Leave Footprints: stamp alternating recessed snow/mud tracks with raised rims when walking!
-      if ((snowAccum > 0.16 || rain > 0.24) && a.speed > 0.28 && !a.onBridge) {
+      // #16 Leave Footprints + Sync-Point Animal Step Foley!
+      if (a.speed > 0.28) {
         a._printDist = (a._printDist ?? 0) + a.speed * dt;
         const stride = a.species === 'horse' ? 0.92 : 0.56;
         if (a._printDist >= stride) {
@@ -2106,7 +2114,14 @@ export function createAnimalSystem({
           const sideOff = (a.species === 'horse' ? 0.24 : 0.14) * a._printSide;
           const px = a.pos.x + Math.cos(a.heading) * sideOff;
           const pz = a.pos.z - Math.sin(a.heading) * sideOff;
-          stampFootprint(px, a.pos.y, pz, a.heading, a.species === 'horse' ? 1.32 : 0.78);
+          if ((snowAccum > 0.16 || rain > 0.24) && !a.onBridge) {
+            stampFootprint(px, a.pos.y, pz, a.heading, a.species === 'horse' ? 1.32 : 0.78);
+          }
+          if (audio?.isEnabled?.()) {
+            _wPos.set(px, a.pos.y, pz); parentGroup.localToWorld(_wPos);
+            const aSurf = a.onBridge ? 'wood' : snowAccum > 0.25 ? 'snow' : rain > 0.35 ? 'water' : 'grass';
+            audio.playAnimalStep?.(_wPos, a.species, aSurf);
+          }
         }
       }
     }
@@ -2214,6 +2229,10 @@ export function createAnimalSystem({
     if (a.species === 'duck') {
       if (actionName === 'jump' || actionName === 'dig' || actionName === 'sniff') {
         a.state = 'dabble'; a.stateTimer = 2.0; a.dipTimer = 1.6;
+        if (audio?.isEnabled?.()) {
+          _wPos.copy(a.pos); parentGroup.localToWorld(_wPos);
+          audio.playWaterPlop?.(_wPos, 0.85);
+        }
         return { ok: true, msg: `${a.label} splashed!` };
       }
       if (actionName === 'sit') { a.state = 'preen'; a.stateTimer = 4.0; return { ok: true, msg: `${a.label} preening` }; }

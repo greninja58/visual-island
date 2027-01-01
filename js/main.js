@@ -207,6 +207,10 @@ createPhysicsWorld({
   },
   onImpact: (kind, worldPos, intensity) => {
     audio.playImpact(kind, worldPos, intensity);
+    if (intensity > 0.52) {
+      const weight = kind === 'boulder' ? 0.42 : kind === 'barrel' ? 0.24 : 0.16;
+      addScreenShake(intensity * weight, worldPos);
+    }
   },
   onRemoveBody: (entry) => {
     elements.removeEntityByMesh(entry.mesh);
@@ -1244,9 +1248,29 @@ function onResize() {
 window.addEventListener('resize', onResize);
 const _prevCamPos = new THREE.Vector3().copy(camera.position);
 let _lensSpeedSmooth = 0;
+// #3 Decaying Screen Shake (zero camera drift: removed at frame start, re-applied strictly before render!)
+let camTrauma = 0;
+const _shakeOffset = new THREE.Vector3();
+const _shakeRight = new THREE.Vector3();
+const _shakeUp = new THREE.Vector3();
+const _followDeadPos = new THREE.Vector3();
+let _followDeadInit = false;
+function addScreenShake(amount, worldPos = null) {
+  let atten = 1.0;
+  if (worldPos) {
+    const d = camera.position.distanceTo(worldPos);
+    atten = Math.max(0, 1.0 - d / 44.0);
+    atten = atten * atten;
+  }
+  camTrauma = Math.min(1.0, camTrauma + amount * atten);
+}
 
 let firstFrame = true;
 renderer.setAnimationLoop((now) => {
+  if (_shakeOffset.lengthSq() > 0) {
+    camera.position.sub(_shakeOffset);
+    _shakeOffset.set(0, 0, 0);
+  }
   if (lastTimeMs === null) lastTimeMs = now;
   const deltaSec = (now - lastTimeMs) * 0.001;
   lastTimeMs = now;
@@ -1298,7 +1322,12 @@ renderer.setAnimationLoop((now) => {
       if (audio.isEnabled()) {
         const delayMs = 220 + Math.random() * 560;
         const pwr = 0.72 + Math.random() * 0.28;
-        setTimeout(() => { if (audio.isEnabled()) audio.playThunder(pwr); }, delayMs);
+        setTimeout(() => {
+          if (audio.isEnabled()) audio.playThunder(pwr);
+          addScreenShake(0.28 * pwr);
+        }, delayMs);
+      } else {
+        addScreenShake(0.22);
       }
     }
   }
@@ -1476,6 +1505,7 @@ renderer.setAnimationLoop((now) => {
     }
     if (!wasOnGround && physicsWorld.player.onGround) {
       audio.playFootstep(getWalkSurface(), 1.18);
+      addScreenShake(Math.min(0.24, (physicsWorld.player.landingDip ?? 0.08) * 1.1));
     }
     wasOnGround = physicsWorld.player.onGround;
 
@@ -1485,7 +1515,24 @@ renderer.setAnimationLoop((now) => {
     if (fa) {
       const lookH = fa.species === 'horse' ? 0.92 : fa.species === 'duck' ? 0.16 : 0.42;
       const sinkAdj = fa.state === 'sleep' ? (fa.species === 'horse' ? -0.35 : -0.18) : fa.state === 'sit' ? -0.08 : 0.0;
-      _followLookL.set(fa.pos.x, fa.pos.y + Math.max(0.14, lookH + sinkAdj), fa.pos.z);
+      // #4 Smooth Camera Follow: subtle velocity look-ahead + 0.06m deadzone so sniffing/grazing twitches don't jitter cam!
+      const ahead = Math.min(1.25, Math.max(0, (fa.speed ?? 0) * 0.24));
+      const rawTx = fa.pos.x + Math.sin(fa.heading) * ahead;
+      const rawTy = fa.pos.y + Math.max(0.14, lookH + sinkAdj);
+      const rawTz = fa.pos.z + Math.cos(fa.heading) * ahead;
+      if (!_followDeadInit || followSnapPending) {
+        _followDeadPos.set(rawTx, rawTy, rawTz);
+        _followDeadInit = true;
+      } else {
+        const dx = rawTx - _followDeadPos.x;
+        const dz = rawTz - _followDeadPos.z;
+        if (Math.hypot(dx, dz) > 0.06) {
+          _followDeadPos.x = rawTx;
+          _followDeadPos.z = rawTz;
+        }
+        _followDeadPos.y = rawTy;
+      }
+      _followLookL.copy(_followDeadPos);
       // In Control Mode, followCamYaw stays locked to YOUR chosen aim angle (never spins with animal turns!)
       // In AI Watch Mode, gently glides behind the animal's heading + optional drag offset.
       if (!controlAnimalMode) {
@@ -1626,6 +1673,19 @@ renderer.setAnimationLoop((now) => {
   const wantFocus = followAnimalName && !tourActive ? 0.52 : 0.0;
   lensPass.uniforms.uFocusAmt.value = THREE.MathUtils.lerp(lensPass.uniforms.uFocusAmt.value, wantFocus, 1 - Math.exp(-rawDt * 5.0));
   lensPass.uniforms.uSpeedBlur.value = _lensSpeedSmooth;
+
+  // #3 Apply exponentially decaying Screen Shake right before rendering (does not affect speed blur or OrbitControls!)
+  if (camTrauma > 0.002) {
+    const mag = camTrauma * camTrauma * 0.24;
+    _shakeRight.setFromMatrixColumn(camera.matrixWorld, 0);
+    _shakeUp.setFromMatrixColumn(camera.matrixWorld, 1);
+    const sx = (Math.sin(now * 0.071) + (Math.random() - 0.5) * 0.6) * mag;
+    const sy = (Math.cos(now * 0.089) + (Math.random() - 0.5) * 0.6) * mag;
+    _shakeOffset.copy(_shakeRight).multiplyScalar(sx).addScaledVector(_shakeUp, sy);
+    camera.position.add(_shakeOffset);
+    camTrauma *= Math.exp(-rawDt * 8.5);
+    if (camTrauma < 0.002) camTrauma = 0;
+  }
 
   composer.render();
 

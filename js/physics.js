@@ -709,48 +709,74 @@ export async function createPhysicsWorld({
     return slide;
   }
 
-  // Fixed-timestep physics accumulator so low FPS never spirals into lag spikes
+  // Fixed-timestep physics accumulator + state interpolation (#2 Fixed Timestep)
   let accum = 0;
   const FIXED_DT = 1 / 60;
+  const _impW = new THREE.Vector3();
+  function ensureInterpState(entry) {
+    if (!entry.prevPos) {
+      const t = entry.rb.translation();
+      const r = entry.rb.rotation();
+      entry.prevPos = new THREE.Vector3(t.x, t.y, t.z);
+      entry.currPos = new THREE.Vector3(t.x, t.y, t.z);
+      entry.prevQuat = new THREE.Quaternion(r.x, r.y, r.z, r.w);
+      entry.currQuat = new THREE.Quaternion(r.x, r.y, r.z, r.w);
+    }
+  }
   function step(dt) {
     if (dt <= 0) return;
     accum = Math.min(accum + dt, FIXED_DT * 2.5);
-    let ran = false;
+    const nowMs = performance.now();
     while (accum >= FIXED_DT) {
+      for (const entry of bodies) {
+        ensureInterpState(entry);
+        entry.prevPos.copy(entry.currPos);
+        entry.prevQuat.copy(entry.currQuat);
+      }
       world.timestep = FIXED_DT;
       world.step();
       accum -= FIXED_DT;
-      ran = true;
-    }
-    if (!ran) return;
 
-    const nowMs = performance.now();
-    for (const entry of bodies) {
-      const t = entry.rb.translation();
-      const r = entry.rb.rotation();
-      if (t.y < -36) {
-        entry.rb.setTranslation({ x: entry.spawnPos.x, y: entry.spawnPos.y + 2.5, z: entry.spawnPos.z }, true);
-        entry.rb.setLinvel({ x: 0, y: 0, z: 0 }, true);
-        entry.rb.setAngvel({ x: 0, y: 0, z: 0 }, true);
-        entry.prevVel.set(0, 0, 0);
-        continue;
-      }
-      // Detect real physics collision impulses via velocity delta (triggers 3D HRTF SFX!)
-      if (onImpact) {
-        const v = entry.rb.linvel();
-        const dvx = v.x - entry.prevVel.x;
-        const dvy = v.y - entry.prevVel.y;
-        const dvz = v.z - entry.prevVel.z;
-        const dv = Math.hypot(dvx, dvy, dvz);
-        if (dv > 1.8 && nowMs - entry.lastImpactTime > 95) {
-          entry.lastImpactTime = nowMs;
-          const worldPt = parentGroup.localToWorld(new THREE.Vector3(t.x, t.y, t.z));
-          onImpact(entry.kind, worldPt, Math.min(1, (dv - 1.2) / 10.0));
+      for (const entry of bodies) {
+        const t = entry.rb.translation();
+        const r = entry.rb.rotation();
+        if (t.y < -36) {
+          const sx = entry.spawnPos.x, sy = entry.spawnPos.y + 2.5, sz = entry.spawnPos.z;
+          entry.rb.setTranslation({ x: sx, y: sy, z: sz }, true);
+          entry.rb.setLinvel({ x: 0, y: 0, z: 0 }, true);
+          entry.rb.setAngvel({ x: 0, y: 0, z: 0 }, true);
+          entry.prevVel.set(0, 0, 0);
+          entry.prevPos.set(sx, sy, sz);
+          entry.currPos.set(sx, sy, sz);
+          entry.prevQuat.set(0, 0, 0, 1);
+          entry.currQuat.set(0, 0, 0, 1);
+          continue;
         }
-        entry.prevVel.set(v.x, v.y, v.z);
+        // Detect real physics collision impulses via velocity delta (triggers 3D HRTF SFX & distance shake!)
+        if (onImpact) {
+          const v = entry.rb.linvel();
+          const dvx = v.x - entry.prevVel.x;
+          const dvy = v.y - entry.prevVel.y;
+          const dvz = v.z - entry.prevVel.z;
+          const dv = Math.hypot(dvx, dvy, dvz);
+          if (dv > 1.8 && nowMs - entry.lastImpactTime > 95) {
+            entry.lastImpactTime = nowMs;
+            _impW.set(t.x, t.y, t.z);
+            parentGroup.localToWorld(_impW);
+            onImpact(entry.kind, _impW, Math.min(1, (dv - 1.2) / 10.0));
+          }
+          entry.prevVel.set(v.x, v.y, v.z);
+        }
+        entry.currPos.set(t.x, t.y, t.z);
+        entry.currQuat.set(r.x, r.y, r.z, r.w);
       }
-      entry.mesh.position.set(t.x, t.y, t.z);
-      entry.mesh.quaternion.set(r.x, r.y, r.z, r.w);
+    }
+    // Interpolate rendered meshes between previous and current fixed physics states (buttery smooth at 60–144 Hz!)
+    const alpha = Math.max(0, Math.min(1, accum / FIXED_DT));
+    for (const entry of bodies) {
+      ensureInterpState(entry);
+      entry.mesh.position.lerpVectors(entry.prevPos, entry.currPos, alpha);
+      entry.mesh.quaternion.slerpQuaternions(entry.prevQuat, entry.currQuat, alpha);
     }
   }
 
@@ -767,9 +793,16 @@ export async function createPhysicsWorld({
 
   function resetProps() {
     for (const entry of bodies) {
-      entry.rb.setTranslation({ x: entry.spawnPos.x, y: entry.spawnPos.y + 1.2, z: entry.spawnPos.z }, true);
+      const sx = entry.spawnPos.x, sy = entry.spawnPos.y + 1.2, sz = entry.spawnPos.z;
+      entry.rb.setTranslation({ x: sx, y: sy, z: sz }, true);
       entry.rb.setLinvel({ x: 0, y: 0, z: 0 }, true);
       entry.rb.setAngvel({ x: 0, y: 0, z: 0 }, true);
+      if (entry.prevPos) {
+        entry.prevPos.set(sx, sy, sz);
+        entry.currPos.set(sx, sy, sz);
+        entry.prevQuat.set(0, 0, 0, 1);
+        entry.currQuat.set(0, 0, 0, 1);
+      }
     }
   }
 
